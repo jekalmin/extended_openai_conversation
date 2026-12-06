@@ -19,7 +19,7 @@ class CompositeFunction(Function):
             vol.Schema(
                 {
                     vol.Required("sequence"): vol.All(
-                        cv.ensure_list, [self.function_schema]
+                        cv.ensure_list, vol.Length(min=1), [self.function_schema]
                     )
                 }
             )
