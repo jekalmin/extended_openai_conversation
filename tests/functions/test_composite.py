@@ -3,6 +3,7 @@
 import pytest
 
 # Import Tools and test helpers
+from custom_components.extended_openai_conversation.exceptions import InvalidFunction
 from custom_components.extended_openai_conversation.functions import CompositeFunction
 from homeassistant.core import State
 from tests.helpers import prepare_function_tool_from_yaml
@@ -80,3 +81,8 @@ class TestCompositeFunctionYaml:
         assert "Temperature: 20.0°C" in result
         assert "Humidity: 50%" in result
         assert "Light: off" in result
+
+    def test_composite_empty_sequence_invalid(self, function):
+        """Test an empty sequence is rejected when the function is loaded."""
+        with pytest.raises(InvalidFunction):
+            function.validate_schema({"type": "composite", "sequence": []})
