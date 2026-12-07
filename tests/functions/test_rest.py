@@ -6,6 +6,7 @@ import pytest
 
 # Import Tools and test helpers
 from custom_components.extended_openai_conversation.functions import RestFunction
+from homeassistant.const import CONF_RESOURCE
 from tests.helpers import prepare_function_tool_from_yaml
 
 
@@ -55,3 +56,33 @@ class TestRestFunctionYaml:
             assert result is not None
             assert "Seoul" in result
             mock_rest_data.async_update.assert_called_once()
+
+    async def test_execute_rest_twice_renders_each_call(
+        self, hass, function, exposed_entities, llm_context
+    ):
+        """Test a second call renders the URL from its own arguments."""
+        function_tool = prepare_function_tool_from_yaml("rest_example.yaml")
+        function_config = function_tool["function"]
+        resources = []
+
+        def create_rest_data(hass, rest_config):
+            resources.append(rest_config[CONF_RESOURCE])
+            mock_rest_data = AsyncMock()
+            mock_rest_data.data_without_xml = MagicMock(return_value=None)
+            return mock_rest_data
+
+        with patch(
+            "custom_components.extended_openai_conversation.functions.web.rest.create_rest_data_from_config",
+            side_effect=create_rest_data,
+        ):
+            for city in ("Seoul", "Paris"):
+                await function.execute(
+                    hass,
+                    function_config,
+                    {"city": city, "country_code": "KR"},
+                    llm_context,
+                    exposed_entities,
+                )
+
+        assert "q=Seoul,KR" in resources[0]
+        assert "q=Paris,KR" in resources[1]
