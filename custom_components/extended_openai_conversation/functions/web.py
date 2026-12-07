@@ -79,7 +79,7 @@ class RestFunction(Function):
         exposed_entities: list[dict[str, Any]],
     ) -> Any:
         """Execute REST API call."""
-        rest_data = get_rest_data(hass, function_config, arguments)
+        rest_data = get_rest_data(hass, dict(function_config), arguments)
 
         await rest_data.async_update()
         value = rest_data.data_without_xml()
@@ -116,12 +116,13 @@ class ScrapeFunction(Function):
         exposed_entities: list[dict[str, Any]],
     ) -> Any:
         """Execute web scraping."""
-        rest_data = get_rest_data(hass, function_config, arguments)
+        rest_config = dict(function_config)
+        rest_data = get_rest_data(hass, rest_config, arguments)
         coordinator = scrape.coordinator.ScrapeCoordinator(
             hass,
             None,
             rest_data,
-            function_config,
+            rest_config,
             scrape.const.DEFAULT_SCAN_INTERVAL,
         )
         await coordinator.async_refresh()
