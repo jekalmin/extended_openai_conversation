@@ -4,6 +4,8 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
+from homeassistant.exceptions import HomeAssistantError
+
 # Import Tools and test helpers
 from custom_components.extended_openai_conversation.functions import ScriptFunction
 from tests.helpers import prepare_function_tool_from_yaml
@@ -70,3 +72,33 @@ class TestScriptFunctionYaml:
 
             assert result == "Movie mode activated"
             mock_script.async_run.assert_called_once()
+
+    async def test_execute_script_validates_device_action(
+        self, hass, function, exposed_entities, llm_context
+    ):
+        """Test device actions get full validation before the script runs."""
+        function_config = function.validate_schema(
+            {
+                "type": "script",
+                "sequence": [
+                    {
+                        "device_id": "unknown_device",
+                        "domain": "light",
+                        "type": "turn_on",
+                        "entity_id": "light.living_room",
+                    }
+                ],
+            }
+        )
+
+        with (
+            patch(
+                "custom_components.extended_openai_conversation.functions.script.Script"
+            ) as mock_script_class,
+            pytest.raises(HomeAssistantError, match="Unknown device"),
+        ):
+            await function.execute(
+                hass, function_config, {}, llm_context, exposed_entities
+            )
+
+        mock_script_class.assert_not_called()
