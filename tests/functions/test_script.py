@@ -3,11 +3,14 @@
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
+import voluptuous as vol
 
-from homeassistant.exceptions import HomeAssistantError
+from custom_components.extended_openai_conversation.exceptions import InvalidFunction
 
 # Import Tools and test helpers
 from custom_components.extended_openai_conversation.functions import ScriptFunction
+from homeassistant.exceptions import HomeAssistantError
+from homeassistant.helpers.script import async_validate_actions_config
 from tests.helpers import prepare_function_tool_from_yaml
 
 
@@ -73,25 +76,77 @@ class TestScriptFunctionYaml:
             assert result == "Movie mode activated"
             mock_script.async_run.assert_called_once()
 
-    async def test_execute_script_validates_device_action(
+    async def test_execute_script_keeps_validated_sequence(
         self, hass, function, exposed_entities, llm_context
     ):
-        """Test device actions get full validation before the script runs."""
+        """Test a schema-validated sequence is not run through the schema again."""
         function_config = function.validate_schema(
             {
                 "type": "script",
                 "sequence": [
-                    {
-                        "device_id": "unknown_device",
-                        "domain": "light",
-                        "type": "turn_on",
-                        "entity_id": "light.living_room",
-                    }
+                    {"variables": {"brightness": "{{ brightness_pct }}"}},
+                    {"wait_template": "{{ is_state('light.living_room', 'on') }}"},
                 ],
             }
         )
 
         with (
+            patch(
+                "custom_components.extended_openai_conversation.functions.script.async_validate_actions_config",
+                wraps=async_validate_actions_config,
+            ) as mock_validate,
+            patch(
+                "custom_components.extended_openai_conversation.functions.script.Script"
+            ) as mock_script_class,
+        ):
+            mock_script_class.return_value.async_run = AsyncMock(return_value=None)
+
+            result = await function.execute(
+                hass, function_config, {}, llm_context, exposed_entities
+            )
+
+        assert result == "Success"
+        mock_validate.assert_called_once_with(hass, function_config["sequence"])
+        # Script gets the sequence the action validation returned
+        assert mock_script_class.call_args.args[1] == function_config["sequence"]
+
+    async def test_execute_script_invalid_action(
+        self, hass, function, exposed_entities, llm_context
+    ):
+        """Test an action failing validation raises InvalidFunction."""
+        function_config = function.validate_schema(
+            {"type": "script", "sequence": [{"delay": 5}]}
+        )
+
+        with (
+            patch(
+                "custom_components.extended_openai_conversation.functions.script.async_validate_actions_config",
+                side_effect=vol.Invalid("invalid action"),
+            ),
+            patch(
+                "custom_components.extended_openai_conversation.functions.script.Script"
+            ) as mock_script_class,
+            pytest.raises(InvalidFunction),
+        ):
+            await function.execute(
+                hass, function_config, {}, llm_context, exposed_entities
+            )
+
+        mock_script_class.assert_not_called()
+
+    async def test_execute_script_validation_error_propagates(
+        self, hass, function, exposed_entities, llm_context
+    ):
+        """Test a Home Assistant error from action validation is not swallowed."""
+        function_config = function.validate_schema(
+            {"type": "script", "sequence": [{"delay": 5}]}
+        )
+
+        with (
+            patch(
+                "custom_components.extended_openai_conversation.functions.script.async_validate_actions_config",
+                side_effect=HomeAssistantError("Unknown device"),
+            ),
             patch(
                 "custom_components.extended_openai_conversation.functions.script.Script"
             ) as mock_script_class,

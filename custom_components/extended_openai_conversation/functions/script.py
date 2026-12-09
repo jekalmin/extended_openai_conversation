@@ -9,7 +9,7 @@ import voluptuous as vol
 
 from homeassistant.components.script import config as script_config
 from homeassistant.core import HomeAssistant
-from homeassistant.helpers import config_validation as cv, llm
+from homeassistant.helpers import llm
 from homeassistant.helpers.script import Script, async_validate_actions_config
 
 from ..const import DOMAIN
@@ -34,7 +34,7 @@ class ScriptFunction(Function):
     ) -> Any:
         try:
             sequence = await async_validate_actions_config(
-                hass, cv.SCRIPT_SCHEMA(function_config["sequence"])
+                hass, function_config["sequence"]
             )
         except vol.Invalid as err:
             raise InvalidFunction("script") from err
