@@ -164,12 +164,18 @@ class ExtendedOpenAIAgentEntity(
                 response=intent_response, conversation_id=user_input.conversation_id
             )
 
-        # Fire conversation finished event
+        # Fire conversation finished event. The system prompt is left out: it
+        # lists every exposed entity and can alone exceed the recorder's event
+        # size limit, and then the event is not stored.
         self.hass.bus.async_fire(
             EVENT_CONVERSATION_FINISHED,
             {
                 "user_input": user_input,
-                "messages": [c.as_dict() for c in chat_log.content],
+                "messages": [
+                    c.as_dict()
+                    for c in chat_log.content
+                    if not isinstance(c, conversation.SystemContent)
+                ],
                 "agent_id": self.subentry.subentry_id,
             },
         )
