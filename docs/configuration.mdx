@@ -59,6 +59,29 @@ Connection settings (API key, base URL, and similar) live on the main integratio
 
     Custom system prompt to guide AI behavior. Supports Jinja2 templates with access to context variables and custom functions.
 
+    ### Keep the system prompt fixed for caching
+
+    If your model server caches fixed system prompts, put instructions above
+    a standalone `<!-- assist-live-context -->` line, and put the changing
+    template below it:
+
+    ```jinja
+    Keep answers short. Use only the tools configured for this assistant.
+    <!-- assist-live-context -->
+    Current time: {{ now() }}
+    {% for entity in exposed_entities %}
+    {{ entity.name }} ({{ entity.entity_id }}): {{ entity.state }}
+    {% endfor %}
+    ```
+
+    Keep action and confirmation rules above the marker. That section must be
+    plain text without Jinja. Below the marker, Home Assistant renders the
+    template once per user turn and sends it alongside the question in the
+    current API request. It does not add that snapshot to the conversation log.
+
+    The marker does not grant access to any devices or tools. Remove it to
+    restore the original behavior. Cache reuse depends on the model server.
+
     ### Available Variables
 
     **Context Variables:**
