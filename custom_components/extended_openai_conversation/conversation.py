@@ -128,10 +128,15 @@ class ExtendedOpenAIAgentEntity(
         function_tools = self._get_function_tools()
 
         try:
+            # Build custom prompt with exposed entities
             system_prompt, live_context = self._build_prompts(
                 exposed_entities, llm_context, user_input
             )
+
+            # Set system prompt in chat log
             chat_log.content[0] = conversation.SystemContent(content=system_prompt)
+
+            # Call the LLM
             await self._async_handle_chat_log(
                 chat_log,
                 function_tools=function_tools,
