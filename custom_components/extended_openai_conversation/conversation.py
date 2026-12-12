@@ -40,6 +40,7 @@ from .entity import ExtendedOpenAIBaseLLMEntity
 from .exceptions import FunctionLoadFailed, FunctionNotFound, InvalidFunction
 from .functions import get_function
 from .helpers import get_exposed_entities
+from .prompt_context import split_prompt
 from .skills import Skill, SkillManager
 
 _LOGGER = logging.getLogger(__name__)
@@ -126,22 +127,22 @@ class ExtendedOpenAIAgentEntity(
         # Get function tools
         function_tools = self._get_function_tools()
 
-        # Build custom prompt with exposed entities
-        system_prompt = self._build_system_prompt(
-            exposed_entities, llm_context, user_input
-        )
-
-        # Set system prompt in chat log
-        chat_log.content[0] = conversation.SystemContent(content=system_prompt)
-
-        # Call the LLM
-
         try:
+            # Build custom prompt with exposed entities
+            system_prompt, live_context = self._build_prompts(
+                exposed_entities, llm_context, user_input
+            )
+
+            # Set system prompt in chat log
+            chat_log.content[0] = conversation.SystemContent(content=system_prompt)
+
+            # Call the LLM
             await self._async_handle_chat_log(
                 chat_log,
                 function_tools=function_tools,
                 exposed_entities=exposed_entities,
                 llm_context=llm_context,
+                live_context=live_context,
             )
         except OpenAIError as err:
             _LOGGER.error(err)
@@ -190,16 +191,21 @@ class ExtendedOpenAIAgentEntity(
             continue_conversation=chat_log.continue_conversation,
         )
 
-    def _build_system_prompt(
+    def _build_prompts(
         self,
         exposed_entities: list[dict],
         llm_context: llm.LLMContext,
         user_input: ConversationInput,
-    ) -> str:
-        """Build system prompt with exposed entities and skills."""
+    ) -> tuple[str, str | None]:
+        """Render the prompt or split fixed instructions from live context."""
         raw_prompt: str = self.subentry.data.get(CONF_PROMPT, DEFAULT_PROMPT)
 
-        result = template.Template(raw_prompt, self.hass).async_render(
+        try:
+            parts = split_prompt(raw_prompt)
+        except ValueError as err:
+            raise HomeAssistantError(str(err)) from err
+        instructions, source = parts if parts is not None else (None, raw_prompt)
+        result = template.Template(source, self.hass).async_render(
             {
                 "ha_name": self.hass.config.location_name,
                 "exposed_entities": exposed_entities,
@@ -210,7 +216,9 @@ class ExtendedOpenAIAgentEntity(
             parse_result=False,
         )
 
-        return str(result)
+        if instructions is None:
+            return str(result), None
+        return instructions, str(result)
 
     def _get_enabled_skills(self) -> list[Skill]:
         """Get enabled skills as list for template rendering."""
