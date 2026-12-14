@@ -54,6 +54,37 @@ class TestNativeFunctionYaml:
         call_args = hass.services.async_call.call_args
         assert call_args[1]["domain"] == "light"
         assert call_args[1]["service"] == "turn_on"
+        # color_temp (mireds) is converted to color_temp_kelvin
+        assert call_args[1]["service_data"]["color_temp_kelvin"] == 2500
+        assert "color_temp" not in call_args[1]["service_data"]
+
+    async def test_execute_service_color_temp_in_kelvin(
+        self, hass, function, exposed_entities, llm_context
+    ):
+        """A color_temp of 1000 or more is already in kelvin."""
+        function_config = prepare_function_tool_from_yaml(
+            "native_execute_service_example.yaml"
+        )["function"]
+        arguments = {
+            "list": [
+                {
+                    "domain": "light",
+                    "service": "turn_on",
+                    "service_data": {
+                        "entity_id": ["light.living_room"],
+                        "color_temp": 3000,
+                    },
+                }
+            ]
+        }
+
+        await function.execute(
+            hass, function_config, arguments, llm_context, exposed_entities
+        )
+
+        service_data = hass.services.async_call.call_args[1]["service_data"]
+        assert service_data["color_temp_kelvin"] == 3000
+        assert "color_temp" not in service_data
 
     async def test_execute_service_with_defaults(
         self, hass, function, exposed_entities, llm_context

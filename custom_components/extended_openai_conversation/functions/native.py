@@ -93,6 +93,18 @@ class NativeFunction(Function):
             entity_id = [e.strip() for e in entity_id.split(",")]
         service_data["entity_id"] = entity_id
 
+        # Light services no longer accept color_temp; models still send it, in
+        # mireds or in kelvin. Mireds are below 1000, kelvin values are above it.
+        if domain == "light" and "color_temp" in service_data:
+            try:
+                value = float(service_data["color_temp"])
+                kelvin = round(value if value >= 1000 else 1_000_000 / value)
+            except TypeError, ValueError, ZeroDivisionError:
+                pass
+            else:
+                del service_data["color_temp"]
+                service_data.setdefault("color_temp_kelvin", kelvin)
+
         if entity_id is None and area_id is None and device_id is None:
             raise CallServiceError(domain, service, service_data)
         if not hass.services.has_service(domain, service):
