@@ -442,8 +442,20 @@ Functions are defined in YAML format. Here's the default configuration:
   function:
     type: native
     name: execute_service
+    entity_filter:
+      mode: exclude
+      entities: []
+      deny_pattern: ""
+      regex_timeout: 0.1
 ```
 
+The optional `entity_filter` block can restrict the default `execute_service`
+and `get_attributes` functions. The `entities` list follows `mode`: `exclude`
+denies listed entities and `include` allows only listed entities.
+`deny_pattern` is always an independent hard-deny regular expression matched
+against the complete entity ID. It does not follow or invert with `mode`.
+Use a regular expression to specify what entities to match. Entities can still be
+manually specified in the main prompt
 <Note>
 You can add multiple function definitions to extend the AI's capabilities. See the [Functions](/functions/overview) section for examples.
 </Note>
