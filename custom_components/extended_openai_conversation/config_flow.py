@@ -72,6 +72,7 @@ from .const import (
     CONF_API_PROVIDER,
     CONF_API_VERSION,
     CONF_BASE_URL,
+    CONF_CANCEL_ACTIVE_CONVERSATION,
     CONF_CHAT_MODEL,
     CONF_CLEAR_EMBEDDING_HISTORY,
     CONF_CLEAR_INTRA_TURN_EMBEDDINGS,
@@ -119,6 +120,7 @@ from .const import (
     CONF_SKILLS,
     CONF_SKIP_AUTHENTICATION,
     CONF_TEMPERATURE,
+    CONF_TOOL_ERROR_REPORTING,
     CONF_TOP_P,
     CONTEXT_PRESERVATION_METHOD_COMPACT,
     CONTEXT_PRESERVATION_METHOD_EMBEDDINGS,
@@ -128,6 +130,7 @@ from .const import (
     DEFAULT_AI_TASK_NAME,
     DEFAULT_AI_TASK_OPTIONS,
     DEFAULT_API_PROVIDER,
+    DEFAULT_CANCEL_ACTIVE_CONVERSATION,
     DEFAULT_CHAT_MODEL,
     DEFAULT_CONF_BASE_URL,
     DEFAULT_CONF_FUNCTION_TOOLS,
@@ -167,6 +170,7 @@ from .const import (
     DEFAULT_SHORTEN_TOOL_CALL_ID,
     DEFAULT_SKIP_AUTHENTICATION,
     DEFAULT_TEMPERATURE,
+    DEFAULT_TOOL_ERROR_REPORTING,
     DEFAULT_TOP_P,
     DOMAIN,
     MCP_CONTEXT_PLACEMENTS,
@@ -179,6 +183,7 @@ from .const import (
     SERVICE_TYPE_AI_ENDPOINT,
     SERVICE_TYPE_MCP,
     SERVICE_TYPES,
+    TOOL_ERROR_REPORTING_OPTIONS,
 )
 from .context_management import (
     EmbeddingMemoryStore,
@@ -434,6 +439,8 @@ DEFAULT_OPTIONS = types.MappingProxyType(
         CONF_CONTEXT_TRUNCATE_STRATEGY: DEFAULT_CONTEXT_PRESERVATION_METHODS,
         CONF_EMBEDDING_HISTORY_RETENTION: DEFAULT_EMBEDDING_HISTORY_RETENTION,
         CONF_SHORTEN_TOOL_CALL_ID: DEFAULT_SHORTEN_TOOL_CALL_ID,
+        CONF_CANCEL_ACTIVE_CONVERSATION: DEFAULT_CANCEL_ACTIVE_CONVERSATION,
+        CONF_TOOL_ERROR_REPORTING: DEFAULT_TOOL_ERROR_REPORTING,
         CONF_ADVANCED_OPTIONS: DEFAULT_ADVANCED_OPTIONS,
     }
 )
@@ -2588,6 +2595,26 @@ class ExtendedOpenAISubentryFlowHandler(ConfigSubentryFlow):
             )
         ] = BooleanSelector()
 
+        schema[
+            vol.Optional(
+                CONF_CANCEL_ACTIVE_CONVERSATION,
+                default=DEFAULT_CANCEL_ACTIVE_CONVERSATION,
+            )
+        ] = BooleanSelector()
+
+        schema[
+            vol.Optional(
+                CONF_TOOL_ERROR_REPORTING,
+                default=DEFAULT_TOOL_ERROR_REPORTING,
+            )
+        ] = SelectSelector(
+            SelectSelectorConfig(
+                options=list(TOOL_ERROR_REPORTING_OPTIONS),
+                mode=SelectSelectorMode.DROPDOWN,
+                translation_key="tool_error_reporting",
+            )
+        )
+
         methods = _selected_context_methods(
             (self._temp_data or {}).get(
                 CONF_CONTEXT_TRUNCATE_STRATEGY, DEFAULT_CONTEXT_PRESERVATION_METHODS
@@ -3169,6 +3196,19 @@ class ExtendedOpenAIAITaskSubentryFlowHandler(ConfigSubentryFlow):
                 default=DEFAULT_SHORTEN_TOOL_CALL_ID,
             )
         ] = BooleanSelector()
+
+        schema[
+            vol.Optional(
+                CONF_TOOL_ERROR_REPORTING,
+                default=DEFAULT_TOOL_ERROR_REPORTING,
+            )
+        ] = SelectSelector(
+            SelectSelectorConfig(
+                options=list(TOOL_ERROR_REPORTING_OPTIONS),
+                mode=SelectSelectorMode.DROPDOWN,
+                translation_key="tool_error_reporting",
+            )
+        )
 
         methods = _selected_context_methods(
             (self._temp_data or {}).get(

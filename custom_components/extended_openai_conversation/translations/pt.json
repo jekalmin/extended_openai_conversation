@@ -113,6 +113,14 @@
                 "embeddings": "Recuperação semântica por embeddings",
                 "keyword": "Pesquisa literal de texto"
             }
+        },
+        "tool_error_reporting": {
+            "options": {
+                "generic": "Comunicar erros genéricos ao agente",
+                "simple": "Comunicar erros simples ao agente",
+                "detailed": "Comunicar erros detalhados ao agente",
+                "raw": "Comunicar erros em bruto ao agente"
+            }
         }
     },
     "config_subentries": {
@@ -153,6 +161,8 @@
                         "reasoning_effort": "Reasoning effort",
                         "service_tier": "Service tier",
                         "shorten_tool_call_id": "Shorten tool call IDs",
+                        "cancel_active_conversation": "Cancelar o turno ativo com uma nova mensagem",
+                        "tool_error_reporting": "Relatório de erros das ferramentas",
                         "context_compaction_target": "Objetivo do prompt compactado",
                         "context_compaction_intra_turn": "Ativar compactação de contexto durante o turno",
                         "clear_embedding_history": "Limpar os arquivos guardados deste agente ao guardar",
@@ -173,6 +183,8 @@
                     },
                     "data_description": {
                         "shorten_tool_call_id": "Required for Mistral AI cloud API compatibility. Enable only if your provider requires short (9-character) tool call IDs. Keep disabled for OpenAI and most other providers.",
+                        "cancel_active_conversation": "Permite que uma nova mensagem na mesma conversa cancele e substitua o turno ativo. As ações e chamadas de ferramentas já concluídas não podem ser anuladas.",
+                        "tool_error_reporting": "Escolha a quantidade de informação de erro devolvida ao agente quando uma chamada de ferramenta falha. Os detalhes completos são sempre registados no Home Assistant.",
                         "context_compaction_target": "Tamanho máximo do prompt ativo em tokens após a compactação. O resumo e o contexto mantido devem caber neste objetivo.",
                         "context_compaction_intra_turn": "Permite que a estratégia de contexto selecionada reduza trocas concluídas de chamadas de ferramentas durante um turno ativo quando o pedido excederia o limite de contexto.",
                         "clear_embedding_history": "Esta ação não é guardada e remove os arquivos persistentes deste agente.",
@@ -227,6 +239,7 @@
                         "reasoning_effort": "Reasoning effort",
                         "service_tier": "Service tier",
                         "shorten_tool_call_id": "Shorten tool call IDs",
+                        "tool_error_reporting": "Relatório de erros das ferramentas",
                         "context_compaction_target": "Objetivo do prompt compactado",
                         "context_compaction_intra_turn": "Ativar compactação de contexto durante o turno",
                         "clear_embedding_history": "Limpar os arquivos guardados deste agente ao guardar",
@@ -247,6 +260,7 @@
                     },
                     "data_description": {
                         "shorten_tool_call_id": "Required for Mistral AI cloud API compatibility. Enable only if your provider requires short (9-character) tool call IDs. Keep disabled for OpenAI and most other providers.",
+                        "tool_error_reporting": "Escolha a quantidade de informação de erro devolvida ao agente quando uma chamada de ferramenta falha. Os detalhes completos são sempre registados no Home Assistant.",
                         "context_compaction_target": "Tamanho máximo do prompt ativo em tokens após a compactação. O resumo e o contexto mantido devem caber neste objetivo.",
                         "context_compaction_intra_turn": "Permite que a estratégia de contexto selecionada reduza trocas concluídas de chamadas de ferramentas durante um turno ativo quando o pedido excederia o limite de contexto.",
                         "clear_embedding_history": "Esta ação não é guardada e remove os arquivos persistentes deste agente.",

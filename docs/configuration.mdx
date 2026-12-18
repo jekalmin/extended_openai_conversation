@@ -209,6 +209,45 @@ Connection settings (API key, base URL, and similar) live on the main integratio
 Enable **Advanced Options** in the configuration to access these model-specific parameters. The available options depend on the selected model.
 
 <AccordionGroup>
+  <Accordion title="Cancel Active Turn on New Message">
+    **Type**: Boolean
+
+    **Default**: Off
+
+    **Available for**: Conversation agents
+
+    When enabled, a new message using the same conversation ID cancels and
+    replaces the active turn instead of being rejected while the conversation
+    is busy. The cancelled turn is removed from the conversation history.
+
+    <Warning>
+    Cancellation stops further processing, but it cannot undo Home Assistant
+    actions or tool calls that the cancelled turn already completed.
+    </Warning>
+  </Accordion>
+
+  <Accordion title="Tool Error Reporting">
+    **Type**: Select
+
+    **Default**: `simple`
+
+    **Options**: `generic`, `simple`, `detailed`, `raw`
+
+    Controls how much diagnostic information a failed tool call returns to the
+    agent. `generic` returns stable error codes and safe fixed messages,
+    `simple` also returns a concise exception reason and `detailed` includes
+    the exception type and available bounded structured diagnostics. `raw`
+    returns the complete formatted exception and traceback without parsing or
+    truncation.
+
+    Complete errors are always logged in Home Assistant. Raw errors can expose
+    file paths, arguments, implementation details and sensitive values. Only
+    enable `raw` for agents and models you trust. Unbounded binary data is
+    never included. A result-processing error explicitly states that the tool
+    may already have run, so the agent does not blindly repeat an action with
+    real-world side effects.
+  </Accordion>
+
   <Accordion title="Compacted Context Target">
     **Type**: Number greater than 0
 
