@@ -14,6 +14,7 @@
                     "api_version": "Versão da API",
                     "organization": "Organização",
                     "skip_authentication": "Saltar autenticação",
+                    "follow_redirects": "Seguir redirecionamentos",
                     "api_provider": "Api Provider"
                 }
             }
@@ -48,6 +49,7 @@
                         "temperature": "Temperatura",
                         "top_p": "Top P",
                         "reasoning_effort": "Reasoning effort",
+                        "extra_body": "Corpo adicional (JSON para backends compatíveis com OpenAI)",
                         "service_tier": "Service tier",
                         "shorten_tool_call_id": "Shorten tool call IDs"
                     },
@@ -78,6 +80,7 @@
                         "temperature": "Temperature",
                         "top_p": "Top P",
                         "reasoning_effort": "Reasoning effort",
+                        "extra_body": "Corpo adicional (JSON para backends compatíveis com OpenAI)",
                         "service_tier": "Service tier",
                         "shorten_tool_call_id": "Shorten tool call IDs"
                     },
@@ -145,6 +148,10 @@
                 "skip_authentication": {
                     "name": "Saltar autenticação",
                     "description": "Skip authentication."
+                },
+                "follow_redirects": {
+                    "name": "Seguir redirecionamentos",
+                    "description": "Seguir redirecionamentos HTTP 3xx ao chamar o URL base. Ative quando o seu anfitrião compatível com OpenAI (por exemplo, um proxy ou gateway) devolver um redirecionamento antes de chegar à API."
                 },
                 "api_provider": {
                     "name": "Api Provider",
