@@ -20,7 +20,7 @@ from homeassistant.exceptions import HomeAssistantError, ServiceNotFound
 from homeassistant.helpers import llm, target as target_helpers
 import homeassistant.util.dt as dt_util
 
-from ..const import CONF_ENTITY_FILTER, EVENT_AUTOMATION_REGISTERED
+from ..const import CONF_BLOCKING, CONF_ENTITY_FILTER, EVENT_AUTOMATION_REGISTERED
 from ..exceptions import CallServiceError, NativeNotFound
 from .base import Function
 from .entity_filter import EntityFilter, validate_entity_filter_config
@@ -36,6 +36,7 @@ class NativeFunction(Function):
                 {
                     vol.Required("name"): str,
                     vol.Optional(CONF_ENTITY_FILTER): validate_entity_filter_config,
+                    vol.Optional(CONF_BLOCKING): bool,
                 }
             )
         )
@@ -97,6 +98,7 @@ class NativeFunction(Function):
                 domain=domain,
                 service=service,
                 service_data=service_data,
+                blocking=function_config.get(CONF_BLOCKING, False),
             )
             return {"success": True}
         except HomeAssistantError as e:

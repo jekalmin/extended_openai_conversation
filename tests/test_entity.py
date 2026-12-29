@@ -1596,7 +1596,7 @@ async def test_context_recall_execution_injects_current_conversation_id():
         "custom_components.extended_openai_conversation.entity.get_function",
         return_value=function,
     ):
-        tool_result, media_parts = await entity._execute_function_tool(
+        tool_result, media_parts, _ = await entity._execute_function_tool(
             function_tool,
             tool_input,
             chat_log,
@@ -1648,7 +1648,7 @@ async def test_browse_recalled_context_injects_current_conversation_id():
         "custom_components.extended_openai_conversation.entity.get_function",
         return_value=function,
     ):
-        tool_result, media_parts = await entity._execute_function_tool(
+        tool_result, media_parts, _ = await entity._execute_function_tool(
             function_tool,
             tool_input,
             chat_log,
@@ -1696,7 +1696,7 @@ async def test_expected_function_error_is_returned_to_model(caplog):
         "custom_components.extended_openai_conversation.entity.get_function",
         return_value=function,
     ):
-        tool_result, media_parts = await entity._execute_function_tool(
+        tool_result, media_parts, _ = await entity._execute_function_tool(
             function_tool,
             tool_input,
             chat_log,
@@ -1736,7 +1736,7 @@ async def test_delayed_function_error_is_returned_before_scheduling(caplog):
         "custom_components.extended_openai_conversation.entity.get_function",
         return_value=function,
     ):
-        tool_result, media_parts = await entity._execute_function_tool(
+        tool_result, media_parts, _ = await entity._execute_function_tool(
             function_tool,
             tool_input,
             MagicMock(conversation_id="conversation-1"),
@@ -1779,7 +1779,7 @@ async def test_missing_function_argument_is_returned_to_model(caplog):
         "custom_components.extended_openai_conversation.entity.get_function",
         return_value=function,
     ):
-        tool_result, _ = await entity._execute_function_tool(
+        tool_result, _, _ = await entity._execute_function_tool(
             function_tool,
             tool_input,
             chat_log,
@@ -1819,7 +1819,7 @@ async def test_unexpected_function_error_is_hidden_from_model(caplog):
         "custom_components.extended_openai_conversation.entity.get_function",
         return_value=function,
     ):
-        tool_result, _ = await entity._execute_function_tool(
+        tool_result, _, _ = await entity._execute_function_tool(
             function_tool,
             tool_input,
             chat_log,
@@ -1859,7 +1859,7 @@ async def test_generic_function_error_omits_exception_reason():
         "custom_components.extended_openai_conversation.entity.get_function",
         return_value=function,
     ):
-        tool_result, _ = await entity._execute_function_tool(
+        tool_result, _, _ = await entity._execute_function_tool(
             function_tool,
             tool_input,
             MagicMock(conversation_id="conversation-1"),
@@ -1909,7 +1909,7 @@ async def test_malformed_tool_json_is_returned_with_detailed_diagnostics(caplog)
         "custom_components.extended_openai_conversation.entity.get_function",
         return_value=function,
     ):
-        tool_result, _ = await entity._execute_function_tool(
+        tool_result, _, _ = await entity._execute_function_tool(
             function_tool,
             tool_input,
             MagicMock(conversation_id="conversation-1"),
@@ -1959,7 +1959,7 @@ async def test_result_processing_failure_reports_detailed_exception(caplog):
             side_effect=ValueError("invalid base64 image data"),
         ),
     ):
-        tool_result, media_parts = await entity._execute_function_tool(
+        tool_result, media_parts, _ = await entity._execute_function_tool(
             function_tool,
             tool_input,
             MagicMock(conversation_id="conversation-1"),

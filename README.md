@@ -296,6 +296,13 @@ the default `get_attributes` template. The exact entity list follows `mode`:
 `deny_pattern` is always an independent hard deny matched against the complete
 entity ID. It does not follow or invert with `mode`. Use a regular expression to specify what entities to match. Entities can still be manually specified in the main prompt
 
+`blocking` is optional configuration for `execute_service` and
+`execute_service_single`. When `true`, each
+service call waits for the service to finish before the next one starts.
+Defaults to `false`, which only dispatches the call. Home Assistant applies no
+timeout to blocking calls, so a long-running service, such as a long script,
+delays the reply.
+
 #### Specification (Spec)
 
 Specification is a
@@ -322,6 +329,63 @@ Reserved Parameters:
           type: integer
           minimum: 0
     ```
+- `final_response`: Optional reply written by the model in the same call, used
+  to skip the follow-up request. See [Final response](#final-response).
+
+#### Final response
+
+Normally, after performing an action, the assistant makes another request to
+the AI model to generate its reply.
+
+The optional `final_response` parameter allows the assistant to prepare its
+reply alongside the requested action. If the action succeeds, the prepared
+reply is used immediately, reducing response times and token usage.
+
+**Configuration**
+
+To enable this feature, add the following property under
+`spec.parameters.properties` to your function's specification:
+
+```yaml
+final_response:
+  type: string
+  description: >-
+    Short reply for the user. Only set it if this call fully completes the
+    request. Omit it if you still need to call other functions, look something
+    up or check the result.
+```
+
+The assistant decides on each call whether to include the reply. Leaving it out
+keeps the normal behaviour. This decision is made before the action runs, so
+keep the description above, or similar wording, to avoid replies that end the
+request too early.
+
+This feature is disabled by default. Only enable it for functions whose result
+the assistant does not need to read, because the reply is written before the
+action runs.
+
+**Supported functions**
+
+- Native service execution (`execute_service` and `execute_service_single`):
+  all requested service calls must succeed.
+- Scripts: the script must explicitly report successful execution by setting
+  `_function_result` to `{success: true}`. Set it as the last step of the
+  script.
+
+If execution fails, the assistant will process the result and respond as
+normal.
+
+**Limitations**
+
+- Not supported for delayed actions or AI Tasks using structured output.
+- When several functions are called together, all must support this feature
+  and report success.
+- Not used while answering a message if the assistant has searched or browsed
+  archived context, if automatic retrieval has more pages available, or if a
+  function result was too large and had to be paginated.
+- By default, Home Assistant does not wait for service calls to finish. To
+  enable this behaviour, set `blocking: true` in the native function
+  configuration.
 
 ### Skills
 
