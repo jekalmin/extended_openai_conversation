@@ -14,7 +14,6 @@ description: Get real-time cryptocurrency prices. Use when users ask about Bitco
    - `python3 scripts/crypto.py eth` - Get Ethereum price
    - `python3 scripts/crypto.py sol` - Get Solana price
    - `python3 scripts/crypto.py doge` - Get Dogecoin price
-   - `python3 scripts/crypto.py <symbol>` - Get any crypto price by symbol
 
 3. **Format the response** with:
    - USD price (and local currency if applicable)
