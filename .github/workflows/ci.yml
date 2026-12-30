@@ -137,7 +137,7 @@ jobs:
             "beautifulsoup4==${{ needs.prepare.outputs.beautifulsoup4-version }}" \
             "lxml==${{ needs.prepare.outputs.lxml-version }}"
           pip install -r requirements_test.txt
-          pip install mypy
+          pip install homeassistant mypy
 
       - name: Run MyPy
         run: mypy custom_components/extended_openai_conversation

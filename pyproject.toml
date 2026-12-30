@@ -19,7 +19,6 @@ dev = [
     "pytest",
     "pytest-asyncio>=0.23.0",
     "pytest-timeout>=2.2.0",
-    "pytest-homeassistant-custom-component>=0.13.0",
 ]
 
 [tool.ruff]
@@ -58,14 +57,9 @@ probatio = "vol"
 
 [tool.pytest.ini_options]
 # HA core (2026.11+) aliases httpx to httpx2 in homeassistant/__init__.py and
-# raises if httpx was already imported. pytest-homeassistant-custom-component's
-# plugin imports respx (which imports httpx) before it imports homeassistant, so
-# early-load a homeassistant module to run the alias first. Not `-p
-# homeassistant`: that's the PHCC plugin's own entry-point name. Can likely be
-# dropped once PHCC is regenerated from a 2026.11 HA release.
-# tests.ha_dev_compat restores names HA core@dev removed that PHCC still
-# imports (see that module).
-addopts = "-p homeassistant.const -p tests.ha_dev_compat"
+# raises if httpx was already imported. Load HA before any installed pytest
+# plugins that might import httpx.
+addopts = "-p homeassistant.const"
 pythonpath = ["."]
 testpaths = ["tests"]
 asyncio_mode = "auto"
