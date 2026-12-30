@@ -4,6 +4,7 @@ from dataclasses import dataclass, field
 
 from openai import AsyncClient
 
+from .activity import ActivityRegistry
 from .context_management import (
     EmbeddingMemoryStore,
     RecallSnapshotStore,
@@ -21,3 +22,4 @@ class OpenAIServiceRuntime:
     reranker_client: RerankerClient | None = None
     recall_snapshots: RecallSnapshotStore = field(default_factory=RecallSnapshotStore)
     tool_snapshots: RecallSnapshotStore = field(default_factory=RecallSnapshotStore)
+    activities: ActivityRegistry = field(default_factory=ActivityRegistry)

@@ -88,6 +88,10 @@ DOWNLOAD_SKILL_SCHEMA = vol.Schema(
     }
 )
 
+CANCEL_TURN_SCHEMA = vol.Schema(
+    {vol.Required("agent_id"): cv.entity_id, vol.Required("conversation_id"): cv.string}
+)
+
 _LOGGER = logging.getLogger(__package__)
 
 
@@ -103,6 +107,22 @@ def _get_ai_endpoint_entry(hass: HomeAssistant, entry_id: str) -> ConfigEntry:
 
 async def async_setup_services(hass: HomeAssistant, config: ConfigType) -> None:
     """Set up services for the extended openai conversation component."""
+
+    async def cancel_turn(call: ServiceCall) -> None:
+        """Cancel a specific conversation turn for an agent."""
+        for entry in hass.config_entries.async_entries(DOMAIN):
+            runtime = getattr(entry, "runtime_data", None)
+            if not isinstance(runtime, OpenAIServiceRuntime):
+                continue
+            for activity in runtime.activities.agents.values():
+                if activity.entity_id == call.data["agent_id"]:
+                    activity.cancel(call.data["conversation_id"])
+                    return
+        raise HomeAssistantError("Agent has no active conversation")
+
+    hass.services.async_register(
+        DOMAIN, "cancel_turn", cancel_turn, schema=CANCEL_TURN_SCHEMA
+    )
 
     async def query_image(call: ServiceCall) -> ServiceResponse:
         """Query an image."""

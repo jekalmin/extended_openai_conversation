@@ -1,3 +1,15 @@
+cancel_turn:
+  name: Cancel conversation turn
+  description: Cancel an active conversation turn for an agent, unless it is compacting.
+  fields:
+    agent_id:
+      required: true
+      selector:
+        entity: {}
+    conversation_id:
+      required: true
+      selector:
+        text: {}
 query_image:
   fields:
     config_entry:

@@ -413,6 +413,8 @@ CONF_EXTRA_BODY = "extra_body"
 DEFAULT_EXTRA_BODY = ""
 
 SERVICE_QUERY_IMAGE = "query_image"
+CONF_ACTIVITY_HISTORY_TURNS = "activity_history_turns"
+DEFAULT_ACTIVITY_HISTORY_TURNS = 3
 
 CONF_PAYLOAD_TEMPLATE = "payload_template"
 
