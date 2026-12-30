@@ -122,6 +122,10 @@ from .const import (
     CONF_SKIP_AUTHENTICATION,
     CONF_TEMPERATURE,
     CONF_TOOL_ERROR_REPORTING,
+    CONF_TOOL_RESULT_PAGE_TOKENS,
+    CONF_TOOL_RESULT_PAGINATION,
+    CONF_TOOL_RESULT_TTL_TIME,
+    CONF_TOOL_RESULT_TTL_TURNS,
     CONF_TOP_P,
     CONTEXT_PRESERVATION_METHOD_COMPACT,
     CONTEXT_PRESERVATION_METHOD_EMBEDDINGS,
@@ -172,6 +176,10 @@ from .const import (
     DEFAULT_SKIP_AUTHENTICATION,
     DEFAULT_TEMPERATURE,
     DEFAULT_TOOL_ERROR_REPORTING,
+    DEFAULT_TOOL_RESULT_PAGE_TOKENS,
+    DEFAULT_TOOL_RESULT_PAGINATION,
+    DEFAULT_TOOL_RESULT_TTL_TIME,
+    DEFAULT_TOOL_RESULT_TTL_TURNS,
     DEFAULT_TOP_P,
     DOMAIN,
     MCP_CONTEXT_PLACEMENTS,
@@ -403,6 +411,10 @@ DEFAULT_CONF_FUNCTION_TOOLS_STR = yaml.dump(
 
 DEFAULT_OPTIONS = types.MappingProxyType(
     {
+        CONF_TOOL_RESULT_PAGINATION: DEFAULT_TOOL_RESULT_PAGINATION,
+        CONF_TOOL_RESULT_PAGE_TOKENS: DEFAULT_TOOL_RESULT_PAGE_TOKENS,
+        CONF_TOOL_RESULT_TTL_TURNS: DEFAULT_TOOL_RESULT_TTL_TURNS,
+        CONF_TOOL_RESULT_TTL_TIME: DEFAULT_TOOL_RESULT_TTL_TIME,
         CONF_PROMPT: DEFAULT_PROMPT,
         CONF_CHAT_MODEL: DEFAULT_CHAT_MODEL,
         CONF_MAX_TOKENS: DEFAULT_MAX_TOKENS,
@@ -481,6 +493,8 @@ def _advanced_form_values(
 ) -> dict[str, Any]:
     """Return advanced-form values with text-selector values normalized."""
     values = {**options, **(user_input or {})}
+    tool_ttl = values.get(CONF_TOOL_RESULT_TTL_TURNS, DEFAULT_TOOL_RESULT_TTL_TURNS)
+    values[CONF_TOOL_RESULT_TTL_TURNS] = "" if tool_ttl is None else str(tool_ttl)
     snapshot_ttl_turns = values.get(
         CONF_CONTEXT_RECALL_SNAPSHOT_TTL_TURNS,
         DEFAULT_CONTEXT_RECALL_SNAPSHOT_TTL_TURNS,
@@ -542,6 +556,62 @@ async def _async_clear_agent_memories(
         await runtime.embedding_memory.async_clear_persistent(agent_id)
     if temporary:
         await runtime.embedding_memory.async_clear_temporary(agent_id)
+
+
+def _add_tool_result_pagination_schema(schema: dict[Any, Any]) -> None:
+    """Use the same advanced settings for conversation and task agents."""
+    schema.update(
+        {
+            vol.Optional(
+                CONF_TOOL_RESULT_PAGINATION, default=DEFAULT_TOOL_RESULT_PAGINATION
+            ): BooleanSelector(),
+            vol.Optional(
+                CONF_TOOL_RESULT_PAGE_TOKENS, default=DEFAULT_TOOL_RESULT_PAGE_TOKENS
+            ): NumberSelector(
+                NumberSelectorConfig(min=1, step=1, unit_of_measurement="tokens")
+            ),
+            vol.Optional(
+                CONF_TOOL_RESULT_TTL_TURNS, default=str(DEFAULT_TOOL_RESULT_TTL_TURNS)
+            ): TextSelector(),
+            vol.Optional(
+                CONF_TOOL_RESULT_TTL_TIME, default=DEFAULT_TOOL_RESULT_TTL_TIME
+            ): TextSelector(),
+        }
+    )
+
+
+def _validate_tool_result_pagination_input(
+    user_input: dict[str, Any],
+) -> dict[str, str]:
+    """Validate independent pagination settings without coercing booleans."""
+    errors: dict[str, str] = {}
+    if not user_input.get(CONF_TOOL_RESULT_PAGINATION, DEFAULT_TOOL_RESULT_PAGINATION):
+        return errors
+    tokens = user_input.get(
+        CONF_TOOL_RESULT_PAGE_TOKENS, DEFAULT_TOOL_RESULT_PAGE_TOKENS
+    )
+    if (
+        isinstance(tokens, bool)
+        or not isinstance(tokens, (int, float))
+        or tokens < 1
+        or not float(tokens).is_integer()
+    ):
+        errors[CONF_TOOL_RESULT_PAGE_TOKENS] = "invalid_context_recall_max_results"
+    else:
+        user_input[CONF_TOOL_RESULT_PAGE_TOKENS] = int(tokens)
+    try:
+        user_input[CONF_TOOL_RESULT_TTL_TURNS] = normalize_recall_snapshot_ttl_turns(
+            user_input.get(CONF_TOOL_RESULT_TTL_TURNS, DEFAULT_TOOL_RESULT_TTL_TURNS)
+        )
+    except ValueError:
+        errors[CONF_TOOL_RESULT_TTL_TURNS] = "invalid_context_recall_max_results"
+    try:
+        user_input[CONF_TOOL_RESULT_TTL_TIME] = normalize_embedding_history_retention(
+            user_input.get(CONF_TOOL_RESULT_TTL_TIME, DEFAULT_TOOL_RESULT_TTL_TIME)
+        )
+    except ValueError:
+        errors[CONF_TOOL_RESULT_TTL_TIME] = "invalid_context_recall_snapshot_ttl_time"
+    return errors
 
 
 def _validate_retrieval_duration_input(
@@ -2468,7 +2538,10 @@ class ExtendedOpenAISubentryFlowHandler(ConfigSubentryFlow):
                 CONF_CONTEXT_TRUNCATE_STRATEGY,
                 DEFAULT_CONTEXT_PRESERVATION_METHODS,
             )
-            errors = _validate_embedding_history_retention_input(methods, user_input)
+            errors = _validate_tool_result_pagination_input(user_input)
+            errors.update(
+                _validate_embedding_history_retention_input(methods, user_input)
+            )
             errors.update(
                 _validate_context_recall_snapshot_ttl_time_input(methods, user_input)
             )
@@ -2633,6 +2706,7 @@ class ExtendedOpenAISubentryFlowHandler(ConfigSubentryFlow):
                 CONF_CONTEXT_TRUNCATE_STRATEGY, DEFAULT_CONTEXT_PRESERVATION_METHODS
             )
         )
+        _add_tool_result_pagination_schema(schema)
         if methods:
             schema[
                 vol.Optional(
@@ -3070,7 +3144,10 @@ class ExtendedOpenAIAITaskSubentryFlowHandler(ConfigSubentryFlow):
                 CONF_CONTEXT_TRUNCATE_STRATEGY,
                 DEFAULT_CONTEXT_PRESERVATION_METHODS,
             )
-            errors = _validate_embedding_history_retention_input(methods, user_input)
+            errors = _validate_tool_result_pagination_input(user_input)
+            errors.update(
+                _validate_embedding_history_retention_input(methods, user_input)
+            )
             errors.update(
                 _validate_context_recall_snapshot_ttl_time_input(methods, user_input)
             )
@@ -3228,6 +3305,7 @@ class ExtendedOpenAIAITaskSubentryFlowHandler(ConfigSubentryFlow):
                 CONF_CONTEXT_TRUNCATE_STRATEGY, DEFAULT_CONTEXT_PRESERVATION_METHODS
             )
         )
+        _add_tool_result_pagination_schema(schema)
         if methods:
             schema[
                 vol.Optional(

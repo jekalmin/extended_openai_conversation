@@ -216,7 +216,8 @@ def test_get_function_tools_returns_default_when_unconfigured():
 
     tools = entity._get_function_tools()
 
-    assert tools == DEFAULT_CONF_FUNCTION_TOOLS
+    assert tools[:-1] == DEFAULT_CONF_FUNCTION_TOOLS
+    assert tools[-1]["spec"]["name"] == "browse_tool_result"
 
 
 def test_get_function_tools_adds_mcp_for_assigned_servers():
@@ -235,7 +236,7 @@ def test_get_function_tools_adds_mcp_for_assigned_servers():
 
     tools = entity._get_function_tools()
 
-    assert len(tools) == 1
+    assert len(tools) == 2
     assert tools[0]["spec"]["name"] == "mcp"
     assert tools[0]["function"] == {
         "type": "mcp",
@@ -268,7 +269,7 @@ def test_get_function_tools_adds_recall_only_for_retrieval_agents(strategy):
 
     tools = entity._get_function_tools()
 
-    assert len(tools) == 2
+    assert len(tools) == 3
     assert tools[0]["spec"]["name"] == "context_recall"
     assert tools[0]["function"] == {
         "type": "context_recall",
@@ -311,7 +312,7 @@ def test_get_function_tools_parses_custom_yaml():
 
     tools = entity._get_function_tools()
 
-    assert len(tools) == 1
+    assert len(tools) == 2
     assert tools[0]["spec"]["name"] == "test_function"
 
 

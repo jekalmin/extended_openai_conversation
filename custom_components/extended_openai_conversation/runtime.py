@@ -20,3 +20,4 @@ class OpenAIServiceRuntime:
     embedding_memory: EmbeddingMemoryStore | None = None
     reranker_client: RerankerClient | None = None
     recall_snapshots: RecallSnapshotStore = field(default_factory=RecallSnapshotStore)
+    tool_snapshots: RecallSnapshotStore = field(default_factory=RecallSnapshotStore)

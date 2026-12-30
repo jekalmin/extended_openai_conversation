@@ -55,6 +55,8 @@ class RecallSnapshotPage:
     current_page: int
     total_pages: int
     ttl_turns_remaining: int | None
+    expires_at: datetime
+    ttl_seconds_remaining: int
 
 
 class RecallSnapshotStore:
@@ -95,6 +97,9 @@ class RecallSnapshotStore:
     ) -> str:
         """Create a snapshot and return its unguessable identifier."""
         ttl_turns = normalize_recall_snapshot_ttl_turns(ttl_turns)
+        if ttl_time <= timedelta(0):
+            raise ValueError("Snapshot time lifetime must be positive")
+        self.cleanup_expired()
         now = self._now()
         snapshot_id = uuid4().hex
         self._snapshots[snapshot_id] = RecallSnapshot(
@@ -139,6 +144,8 @@ class RecallSnapshotStore:
             current_page=page,
             total_pages=len(snapshot.pages),
             ttl_turns_remaining=snapshot.ttl_turns,
+            expires_at=snapshot.expires_at,
+            ttl_seconds_remaining=int(snapshot.ttl_time.total_seconds()),
         )
 
     def discard(self, scope: RecallSnapshotScope, snapshot_id: str) -> None:

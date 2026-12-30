@@ -307,9 +307,12 @@ async def test_ai_entry_periodically_cleans_context_memory(hass):
 
     cleanup_snapshots = MagicMock()
     entry.runtime_data.recall_snapshots.cleanup_expired = cleanup_snapshots
+    cleanup_tool_snapshots = MagicMock()
+    entry.runtime_data.tool_snapshots.cleanup_expired = cleanup_tool_snapshots
     cleanup_callback = track_interval.call_args.args[1]
     await cleanup_callback(datetime(2026, 1, 1, tzinfo=UTC))
 
     cleanup_snapshots.assert_called_once_with()
+    cleanup_tool_snapshots.assert_called_once_with()
     assert memory_store.async_cleanup_expired.await_count == 2
     entry.async_on_unload.assert_any_call(cancel_interval)

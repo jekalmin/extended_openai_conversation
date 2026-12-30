@@ -61,6 +61,10 @@ from .const import (
     CONF_SHORTEN_TOOL_CALL_ID,
     CONF_TEMPERATURE,
     CONF_TOOL_ERROR_REPORTING,
+    CONF_TOOL_RESULT_PAGE_TOKENS,
+    CONF_TOOL_RESULT_PAGINATION,
+    CONF_TOOL_RESULT_TTL_TIME,
+    CONF_TOOL_RESULT_TTL_TURNS,
     CONF_TOP_P,
     CONTEXT_MANAGEMENT_FUNCTION_NAMES,
     CONTEXT_PRESERVATION_METHOD_EMBEDDINGS,
@@ -84,6 +88,10 @@ from .const import (
     DEFAULT_SHORTEN_TOOL_CALL_ID,
     DEFAULT_TEMPERATURE,
     DEFAULT_TOOL_ERROR_REPORTING,
+    DEFAULT_TOOL_RESULT_PAGE_TOKENS,
+    DEFAULT_TOOL_RESULT_PAGINATION,
+    DEFAULT_TOOL_RESULT_TTL_TIME,
+    DEFAULT_TOOL_RESULT_TTL_TURNS,
     DEFAULT_TOP_P,
     DOMAIN,
     MCP_CONTEXT_PLACEMENT_COMBINED_SYSTEM,
@@ -111,9 +119,11 @@ from .context_management.compaction import (
 from .context_management.manager import ContextManagementMixin
 from .context_management.recall import ContextRecallMixin
 from .context_management.recall_result import build_paginated_recall_result
+from .context_management.tool_result import paginate_tool_messages
 from .exceptions import FunctionNotFound, TokenLengthExceededError
 from .functions import get_function
 from .functions.mcp import build_mcp_function_tool
+from .functions.tool_result import build_browse_tool_result_function_tool
 from .helpers import (
     async_create_chat_completion,
     async_get_embedding_recall_prefix,
@@ -854,9 +864,18 @@ class ExtendedOpenAIBaseLLMEntity(ContextRecallMixin, ContextManagementMixin, En
 
     def _get_internal_function_tools(self) -> list[dict[str, Any]]:
         """Return integration-managed tools enabled for this agent."""
-        return (
+        tools = (
             self._get_mcp_function_tools() + self._get_context_recall_function_tools()
         )
+        if self.subentry.data.get(
+            CONF_TOOL_RESULT_PAGINATION, DEFAULT_TOOL_RESULT_PAGINATION
+        ):
+            tools.append(
+                build_browse_tool_result_function_tool(
+                    self.entry.entry_id, self.subentry.subentry_id
+                )
+            )
+        return tools
 
     async def _async_get_mcp_agent_context(self, language: str) -> MCPAgentContext:
         """Build template values and automatic context for assigned MCP services."""
@@ -1000,6 +1019,7 @@ class ExtendedOpenAIBaseLLMEntity(ContextRecallMixin, ContextManagementMixin, En
         )
         if isinstance(runtime, OpenAIServiceRuntime):
             runtime.recall_snapshots.advance_turn(self.subentry.subentry_id)
+            runtime.tool_snapshots.advance_turn(self.subentry.subentry_id)
 
         (
             recalled_memories,
@@ -1069,18 +1089,64 @@ class ExtendedOpenAIBaseLLMEntity(ContextRecallMixin, ContextManagementMixin, En
             )
             if permanent_tools_placement is None and default_prompt_placement is None:
                 context_messages = self._mcp_context_messages(mcp_context)
-                messages: list[ChatCompletionMessageParam] = [
+                converted_messages = [
                     *context_messages,
                     *converted_messages,
                 ]
-                return messages
-
-            _place_mcp_agent_context(
-                converted_messages,
-                mcp_context,
-                permanent_tools_placement or DEFAULT_MCP_PERMANENT_TOOLS_PLACEMENT,
-                default_prompt_placement or DEFAULT_MCP_DEFAULT_PROMPT_PLACEMENT,
-            )
+            else:
+                _place_mcp_agent_context(
+                    converted_messages,
+                    mcp_context,
+                    permanent_tools_placement or DEFAULT_MCP_PERMANENT_TOOLS_PLACEMENT,
+                    default_prompt_placement or DEFAULT_MCP_DEFAULT_PROMPT_PLACEMENT,
+                )
+            if (
+                options.get(CONF_TOOL_RESULT_PAGINATION, DEFAULT_TOOL_RESULT_PAGINATION)
+                and isinstance(runtime, OpenAIServiceRuntime)
+                and recall_snapshot_scope is not None
+            ):
+                replacements = paginate_tool_messages(
+                    converted_messages,
+                    [
+                        {"type": "function", "function": tool["spec"]}
+                        for tool in function_tools
+                    ],
+                    runtime.tool_snapshots,
+                    recall_snapshot_scope,
+                    int(
+                        options.get(
+                            CONF_TOOL_RESULT_PAGE_TOKENS,
+                            DEFAULT_TOOL_RESULT_PAGE_TOKENS,
+                        )
+                    ),
+                    int(options.get(CONF_CONTEXT_THRESHOLD, DEFAULT_CONTEXT_THRESHOLD))
+                    - int(options.get(CONF_MAX_TOKENS, DEFAULT_MAX_TOKENS)),
+                    normalize_recall_snapshot_ttl_turns(
+                        options.get(
+                            CONF_TOOL_RESULT_TTL_TURNS, DEFAULT_TOOL_RESULT_TTL_TURNS
+                        )
+                    ),
+                    embedding_history_retention(
+                        options.get(
+                            CONF_TOOL_RESULT_TTL_TIME, DEFAULT_TOOL_RESULT_TTL_TIME
+                        )
+                    ),
+                )
+                for index, content in enumerate(chat_log.content):
+                    if not isinstance(content, conversation.ToolResultContent):
+                        continue
+                    request_call_id = (
+                        _shorten_tool_call_id(content.tool_call_id)
+                        if shorten_tool_call_id
+                        else content.tool_call_id
+                    )
+                    if request_call_id in replacements:
+                        chat_log.content[index] = _make_tool_result_content(
+                            content.agent_id,
+                            content.tool_call_id,
+                            content.tool_name,
+                            replacements[request_call_id],
+                        )
             return converted_messages
 
         messages = await _build_request_messages()

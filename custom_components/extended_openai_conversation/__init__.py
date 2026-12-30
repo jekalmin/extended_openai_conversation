@@ -150,23 +150,23 @@ async def async_setup_entry(
     runtime = entry.runtime_data
     context_memory = runtime.embedding_memory
 
-    if context_memory is not None:
-
-        async def _async_cleanup_context_memory(_: datetime) -> None:
-            """Discard expired persistent and in-memory context data."""
-            runtime.recall_snapshots.cleanup_expired()
-            try:
+    async def _async_cleanup_context_memory(_: datetime) -> None:
+        """Discard expired persistent and in-memory context data."""
+        runtime.recall_snapshots.cleanup_expired()
+        runtime.tool_snapshots.cleanup_expired()
+        try:
+            if context_memory is not None:
                 await context_memory.async_cleanup_expired()
-            except Exception:  # pylint: disable=broad-except
-                _LOGGER.exception("Unable to clean expired context memory")
+        except Exception:  # pylint: disable=broad-except
+            _LOGGER.exception("Unable to clean expired context memory")
 
-        entry.async_on_unload(
-            async_track_time_interval(
-                hass,
-                _async_cleanup_context_memory,
-                _CONTEXT_MEMORY_CLEANUP_INTERVAL,
-            )
+    entry.async_on_unload(
+        async_track_time_interval(
+            hass,
+            _async_cleanup_context_memory,
+            _CONTEXT_MEMORY_CLEANUP_INTERVAL,
         )
+    )
 
     await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
     entry.async_on_unload(entry.add_update_listener(update_listener))

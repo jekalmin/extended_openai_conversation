@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from ..const import (
     BROWSE_RECALLED_CONTEXT_FUNCTION_NAME,
+    BROWSE_TOOL_RESULT_FUNCTION_NAME,
     CONTEXT_RECALL_FUNCTION_NAME,
     CONTEXT_SEARCH_FUNCTION_NAME,
     MCP_FUNCTION_NAME,
@@ -23,11 +24,13 @@ from .native import NativeFunction
 from .script import ScriptFunction
 from .sqlite import SqliteFunction
 from .template import TemplateFunction
+from .tool_result import BrowseToolResultFunction
 from .web import RestFunction, ScrapeFunction
 
 __all__ = [
     "BashFunction",
     "BrowseRecalledContextFunction",
+    "BrowseToolResultFunction",
     "CompositeFunction",
     "ContextRecallFunction",
     "ContextSearchFunction",
@@ -61,6 +64,7 @@ FUNCTIONS: dict[str, Function] = {
     CONTEXT_RECALL_FUNCTION_NAME: ContextRecallFunction(),
     CONTEXT_SEARCH_FUNCTION_NAME: ContextSearchFunction(),
     BROWSE_RECALLED_CONTEXT_FUNCTION_NAME: BrowseRecalledContextFunction(),
+    BROWSE_TOOL_RESULT_FUNCTION_NAME: BrowseToolResultFunction(),
 }
 
 
