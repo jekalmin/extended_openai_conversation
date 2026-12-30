@@ -285,6 +285,7 @@ async def _run(
     chat_log = chat_log or _make_chat_log()
     create = AsyncMock(side_effect=[_stream(chunks) for chunks in responses])
     function = MagicMock()
+    function.validate_execution = AsyncMock()
     function.execute = AsyncMock(side_effect=function_results)
     functions_by_type = functions_by_type or {}
     with (

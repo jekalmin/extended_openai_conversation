@@ -39,7 +39,16 @@ jobs:
           get_package_version() {
             local manifest="$1"
             local package="$2"
-            echo "$manifest" | grep -o "\"$package==[^\"]*\"" | sed "s/\"$package==//;s/\"//"
+            local requirement
+            requirement=$(printf '%s\n' "$manifest" | grep -oE "\"$package(\[[^]]+\])?==[^\"]+\"") || {
+              echo "Expected one pinned requirement for $package" >&2
+              return 1
+            }
+            if [[ "$requirement" == *$'\n'* ]]; then
+              echo "Expected one pinned requirement for $package" >&2
+              return 1
+            fi
+            printf '%s\n' "$requirement" | sed -E 's/^"[^=]+==([^\"]+)"$/\1/'
           }
 
           # Get Python version from HA core

@@ -23,7 +23,7 @@ import homeassistant.util.dt as dt_util
 from ..const import CONF_BLOCKING, CONF_ENTITY_FILTER, EVENT_AUTOMATION_REGISTERED
 from ..exceptions import CallServiceError, NativeNotFound
 from .base import Function
-from .entity_filter import EntityFilter, validate_entity_filter_config
+from .entity_filter import EntityFilter
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -35,7 +35,7 @@ class NativeFunction(Function):
             vol.Schema(
                 {
                     vol.Required("name"): str,
-                    vol.Optional(CONF_ENTITY_FILTER): validate_entity_filter_config,
+                    vol.Optional(CONF_ENTITY_FILTER): EntityFilter.from_config,
                     vol.Optional(CONF_BLOCKING): bool,
                 }
             )
@@ -89,7 +89,7 @@ class NativeFunction(Function):
         llm_context: llm.LLMContext | None,
         exposed_entities: list[dict[str, Any]],
     ) -> dict[str, Any]:
-        domain, service, service_data = self._validate_service_call(
+        domain, service, service_data = await self._async_validate_service_call(
             hass, function_config, service_argument, exposed_entities
         )
 
@@ -105,7 +105,7 @@ class NativeFunction(Function):
             _LOGGER.error(e)
             return {"error": str(e)}
 
-    def _validate_service_call(
+    async def _async_validate_service_call(
         self,
         hass: HomeAssistant,
         function_config: dict[str, Any],
@@ -149,11 +149,13 @@ class NativeFunction(Function):
                     if entity_id.partition(".")[0] == domain
                 }
             selected_entity_ids = set(selection.entity_ids) | resolved_entity_ids
-            EntityFilter.from_config(entity_filter_config).validate(selected_entity_ids)
+            await EntityFilter.from_config(entity_filter_config).async_validate(
+                hass, selected_entity_ids
+            )
 
         return domain, service, service_data
 
-    def validate_execution(
+    async def validate_execution(
         self,
         hass: HomeAssistant,
         function_config: dict[str, Any],
@@ -161,10 +163,14 @@ class NativeFunction(Function):
         exposed_entities: list[dict[str, Any]],
     ) -> None:
         """Validate delayed service calls before reporting them as scheduled."""
-        if function_config["name"] != "execute_service":
+        if function_config["name"] == "execute_service_single":
+            service_arguments = [arguments]
+        elif function_config["name"] == "execute_service":
+            service_arguments = arguments.get("list", [])
+        else:
             return
-        for service_argument in arguments.get("list", []):
-            self._validate_service_call(
+        for service_argument in service_arguments:
+            await self._async_validate_service_call(
                 hass, function_config, service_argument, exposed_entities
             )
 

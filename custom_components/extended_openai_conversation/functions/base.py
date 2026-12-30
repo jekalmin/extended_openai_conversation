@@ -50,7 +50,7 @@ class Function(ABC):
         if not_exposed:
             raise EntityNotExposed(", ".join(not_exposed))
 
-    def validate_execution(
+    async def validate_execution(
         self,
         hass: HomeAssistant,
         function_config: dict[str, Any],

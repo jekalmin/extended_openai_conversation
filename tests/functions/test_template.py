@@ -81,7 +81,7 @@ class TestTemplateFunctionYaml:
                 "type": "template",
                 "value_template": "{{ entity_id | join(',') }}",
                 "entity_filter": {
-                    "mode": "exclude",
+                    "mode": "deny",
                     "entities": ["sensor.temperature"],
                 },
             }
@@ -99,13 +99,13 @@ class TestTemplateFunctionYaml:
     async def test_entity_filter_allows_get_attributes_target(
         self, hass, function, exposed_entities, llm_context
     ):
-        """An entity selected in include mode can be rendered."""
+        """An entity selected in allow mode can be rendered."""
         function_config = function.validate_schema(
             {
                 "type": "template",
                 "value_template": "{{ entity_id | join(',') }}",
                 "entity_filter": {
-                    "mode": "include",
+                    "mode": "allow",
                     "entities": ["sensor.temperature"],
                 },
             }
@@ -121,6 +121,53 @@ class TestTemplateFunctionYaml:
 
         assert result == "sensor.temperature"
 
+    async def test_entity_filter_rechecks_template_conditions_before_reading(
+        self, hass, function, exposed_entities, llm_context
+    ):
+        """Read access follows the current condition, not the setup-time state."""
+        function_config = function.validate_schema(
+            {
+                "type": "template",
+                "value_template": "{{ entity_id | join(',') }}",
+                "entity_filter": {
+                    "mode": "deny",
+                    "entities": [
+                        {
+                            "sensor.temperature": {
+                                "mode": "allow",
+                                "conditions": [
+                                    {
+                                        "condition": "template",
+                                        "value_template": "{{ is_state('input_boolean.allow', 'on') }}",
+                                    }
+                                ],
+                            }
+                        }
+                    ],
+                },
+            }
+        )
+        hass.states.get.return_value = State("input_boolean.allow", "on")
+        assert (
+            await function.execute(
+                hass,
+                function_config,
+                {"entity_id": "sensor.temperature"},
+                llm_context,
+                exposed_entities,
+            )
+            == "sensor.temperature"
+        )
+        hass.states.get.return_value = State("input_boolean.allow", "off")
+        with pytest.raises(EntityAccessDenied):
+            await function.execute(
+                hass,
+                function_config,
+                {"entity_id": "sensor.temperature"},
+                llm_context,
+                exposed_entities,
+            )
+
     async def test_entity_filter_accepts_comma_separated_entity_string(
         self, hass, function, exposed_entities, llm_context
     ):
@@ -130,7 +177,7 @@ class TestTemplateFunctionYaml:
                 "type": "template",
                 "value_template": "{{ entity_id | join(',') }}",
                 "entity_filter": {
-                    "mode": "include",
+                    "mode": "allow",
                     "entities": ["sensor.temperature", "sensor.humidity"],
                 },
             }
@@ -162,7 +209,7 @@ class TestTemplateFunctionYaml:
                 "type": "template",
                 "value_template": "{{ entity_id }}",
                 "entity_filter": {
-                    "mode": "exclude",
+                    "mode": "deny",
                     "entities": ["sensor.private_room"],
                 },
             }

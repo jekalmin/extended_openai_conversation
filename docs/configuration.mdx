@@ -482,15 +482,15 @@ Functions are defined in YAML format. Here's the default configuration:
     type: native
     name: execute_service
     entity_filter:
-      mode: exclude
+      mode: deny
       entities: []
       deny_pattern: ""
       regex_timeout: 0.1
 ```
 
 The optional `entity_filter` block can restrict the default `execute_service`
-and `get_attributes` functions. The `entities` list follows `mode`: `exclude`
-denies listed entities and `include` allows only listed entities.
+and `get_attributes` functions. The `entities` list follows `mode`: `deny`
+denies listed entities and `allow` allows only listed entities.
 `deny_pattern` is always an independent hard-deny regular expression matched
 against the complete entity ID. It does not follow or invert with `mode`.
 Use a regular expression to specify what entities to match. Entities can still be

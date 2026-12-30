@@ -74,7 +74,7 @@ Access state and attributes of one or multiple entities.
   function:
     type: template
     entity_filter:
-      mode: exclude
+      mode: deny
       entities:
         - sensor.private_room
       deny_pattern: "^sensor\\.secret_.*$"
@@ -96,7 +96,7 @@ This function returns attributes in CSV format, making it easy for the AI to par
 
 The optional `entity_filter` is internal configuration and is not exposed in
 the model's function schema. The exact `entities` list follows `mode`:
-`exclude` denies listed entities, while `include` allows only listed entities.
+`deny` denies listed entities, while `allow` allows only listed entities.
 The `deny_pattern` regular expression is always a hard deny and is matched
 against the complete entity ID. Omit the block to keep the existing behavior.
 
