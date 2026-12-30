@@ -190,7 +190,9 @@ _call_ids = itertools.count()
 
 
 def _tool_call_chunks(
-    *calls: dict, tool_name: str = "execute_services"
+    *calls: dict,
+    tool_name: str = "execute_services",
+    tool_call_ids: list[str | None] | None = None,
 ) -> list[SimpleNamespace]:
     """Return a streamed response with one tool call per given arguments.
 
@@ -202,7 +204,9 @@ def _tool_call_chunks(
     deltas = [
         SimpleNamespace(
             index=index,
-            id=f"call_{next(_call_ids)}",
+            id=tool_call_ids[index]
+            if tool_call_ids is not None
+            else f"call_{next(_call_ids)}",
             function=SimpleNamespace(name=name, arguments=json.dumps(arguments)),
             extra_content=None,
             model_extra=None,
@@ -647,14 +651,20 @@ async def test_own_paginated_result_disables_final_response():
     ]
 
 
-async def test_earlier_paginated_result_disables_final_response_for_the_turn():
+@pytest.mark.parametrize("provider_id", [None, "reused"])
+async def test_earlier_paginated_result_disables_final_response_for_the_turn(
+    provider_id,
+):
     """The model acts before reading the other pages of an earlier result."""
     entity = _make_entity()
     entity.subentry.data = {CONF_TOOL_RESULT_PAGE_TOKENS: 400}
     chat_log, create, _ = await _run(
         [
-            _tool_call_chunks({}, tool_name="run_script"),
-            _tool_call_chunks({"list": [], FINAL_RESPONSE_ARG: "Set to 20 C."}),
+            _tool_call_chunks({}, tool_name="run_script", tool_call_ids=[provider_id]),
+            _tool_call_chunks(
+                {"list": [], FINAL_RESPONSE_ARG: "Set to 20 C."},
+                tool_call_ids=[provider_id],
+            ),
             _text_chunks("Done."),
         ],
         LARGE_RESULT,
@@ -692,7 +702,12 @@ async def test_paginated_result_from_previous_turn_keeps_final_response():
     chat_log.async_add_user_content(conversation.UserContent(content="heating to 20"))
 
     chat_log, create, _ = await _run(
-        [_tool_call_chunks({"list": [], FINAL_RESPONSE_ARG: "Set to 20 C."})],
+        [
+            _tool_call_chunks(
+                {"list": [], FINAL_RESPONSE_ARG: "Set to 20 C."},
+                tool_call_ids=[old_call.id],
+            )
+        ],
         [{"success": True}],
         entity=entity,
         chat_log=chat_log,
@@ -706,7 +721,8 @@ async def test_paginated_result_from_previous_turn_keeps_final_response():
     assert chat_log.content[-1].content == "Set to 20 C."
 
 
-async def test_compacted_paginated_result_still_disables_final_response():
+@pytest.mark.parametrize("provider_id", [None, "reused"])
+async def test_compacted_paginated_result_still_disables_final_response(provider_id):
     """Mid-turn compaction removes the paginated results, not the protection."""
     entity = _make_entity()
     entity.subentry.data = {
@@ -722,10 +738,19 @@ async def test_compacted_paginated_result_still_disables_final_response():
     ) as summarize:
         chat_log, create, _ = await _run(
             [
-                _tool_call_chunks(*[{}] * 5, tool_name="run_script"),
+                _tool_call_chunks(
+                    *[{}] * 5, tool_name="run_script", tool_call_ids=[provider_id] * 5
+                ),
                 # Large arguments push the request over the threshold
-                _tool_call_chunks({"note": "y" * 10000}, tool_name="run_script"),
-                _tool_call_chunks({"list": [], FINAL_RESPONSE_ARG: "Set to 20 C."}),
+                _tool_call_chunks(
+                    {"note": "y" * 10000},
+                    tool_name="run_script",
+                    tool_call_ids=[provider_id],
+                ),
+                _tool_call_chunks(
+                    {"list": [], FINAL_RESPONSE_ARG: "Set to 20 C."},
+                    tool_call_ids=[provider_id],
+                ),
                 _text_chunks("Done."),
             ],
             *[LARGE_RESULT] * 5,

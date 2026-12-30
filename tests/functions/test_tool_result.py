@@ -62,7 +62,10 @@ def test_tool_pages_preserve_complete_json_and_respect_page_budget():
     assert datetime.fromisoformat(result["expires_at"]).tzinfo is not None
 
 
-def test_tool_pagination_prevents_oversized_active_turn_and_releases_old_pages():
+@pytest.mark.parametrize("duplicate_ids", [False, True])
+def test_tool_pagination_prevents_oversized_active_turn_and_releases_old_pages(
+    duplicate_ids,
+):
     """Latest tool data fits without retaining prior page contents in context."""
     store = RecallSnapshotStore()
     scope = RecallSnapshotScope("agent", "conversation")
@@ -76,23 +79,26 @@ def test_tool_pagination_prevents_oversized_active_turn_and_releases_old_pages()
         },
         {
             "role": "tool",
-            "tool_call_id": "new",
+            "tool_call_id": "old" if duplicate_ids else "new",
             "content": json.dumps({"result": "new" * 20000}),
         },
     ]
     replacements = paginate_tool_messages(
         messages, [], store, scope, 1000, 3000, 3, timedelta(hours=2)
     )
-    assert "content" not in replacements["old"]["result"]
-    assert replacements["new"]["result"]["content"]
+    assert "content" not in replacements[2]["result"]
+    assert replacements[3]["result"]["content"]
+    assert (
+        replacements[2]["result"]["snapshot_id"]
+        != replacements[3]["result"]["snapshot_id"]
+    )
     assert _estimate_serialized_tokens({"messages": messages, "tools": []}) <= 3000
     # Rebuilding a request does not create another snapshot or refresh its TTL.
     rebuilt = paginate_tool_messages(
         messages, [], store, scope, 1000, 3000, 3, timedelta(hours=2)
     )
     assert (
-        rebuilt["new"]["result"]["snapshot_id"]
-        == replacements["new"]["result"]["snapshot_id"]
+        rebuilt[3]["result"]["snapshot_id"] == replacements[3]["result"]["snapshot_id"]
     )
 
 
@@ -116,7 +122,7 @@ def test_tool_page_uses_remaining_request_budget(value):
         3,
         timedelta(hours=2),
     )
-    assert replacements["call"]["result"]["content"]
+    assert replacements[0]["result"]["content"]
     assert _estimate_serialized_tokens({"messages": messages, "tools": []}) <= 800
 
 
@@ -198,24 +204,32 @@ def test_tool_browser_visibility_is_per_agent(enabled):
 
 
 @pytest.mark.parametrize("explicit_placement", [False, True])
-@pytest.mark.parametrize("shorten_tool_ids", [False, True])
+@pytest.mark.parametrize("shorten_tool_ids", [False, True, "collision"])
+@pytest.mark.parametrize(
+    "previous_result", [None, "small result", "old report " * 20000]
+)
 async def test_oversized_latest_result_is_paginated_before_model_request(
-    hass, explicit_placement, shorten_tool_ids
+    hass, monkeypatch, explicit_placement, shorten_tool_ids, previous_result
 ):
-    """A giant newest result reaches the model as a page before compaction runs."""
+    """Pages fit and duplicate IDs never overwrite another history result."""
     entity = ExtendedOpenAIBaseLLMEntity.__new__(ExtendedOpenAIBaseLLMEntity)
     entity.hass = hass
     entity.entity_id = "conversation.test"
     entity.entry = MagicMock(entry_id="entry", data={})
     entity.entry.runtime_data = OpenAIServiceRuntime(MagicMock())
     options = {
-        "shorten_tool_call_id": shorten_tool_ids,
+        "shorten_tool_call_id": bool(shorten_tool_ids),
         CONF_CONTEXT_THRESHOLD: 4000,
         CONF_MAX_TOKENS: 500,
         CONF_TOOL_RESULT_PAGE_TOKENS: 1000,
     }
     if explicit_placement:
         options["mcp_default_prompt_placement"] = "combined_system"
+    if shorten_tool_ids == "collision":
+        monkeypatch.setattr(
+            "custom_components.extended_openai_conversation.entity._shorten_tool_call_id",
+            lambda _: "collision",
+        )
     entity.subentry = MagicMock(subentry_id="agent", data=options)
     entity._unsupported_params = {}
     entity._async_recall_embedding_memories = AsyncMock(return_value=([], []))
@@ -229,6 +243,16 @@ async def test_oversized_latest_result_is_paginated_before_model_request(
         conversation.UserContent(content="Read the report."),
         tool,
     ]
+    if previous_result is not None:
+        chat_log.content[1:1] = [
+            conversation.UserContent(content="Read the earlier report."),
+            _make_tool_result_content(
+                "conversation.test",
+                "other" if shorten_tool_ids == "collision" else "call",
+                "report",
+                {"result": previous_result},
+            ),
+        ]
 
     async def no_further_tools(*args):
         if False:
@@ -243,7 +267,7 @@ async def test_oversized_latest_result_is_paginated_before_model_request(
             chat_log,
             entity._get_internal_function_tools(),
             [],
-            mcp_context=MCPAgentContext(),
+            mcp_context=MCPAgentContext(default_prompt="Use the MCP dispatcher."),
         )
     request = complete.await_args.kwargs
     assert (
@@ -256,4 +280,27 @@ async def test_oversized_latest_result_is_paginated_before_model_request(
     payload = _tool_result_data(chat_log.content[-1])["result"]
     assert payload["tool_result_snapshot"] is True
     assert payload["total_pages"] > 1
+    if previous_result is not None:
+        previous_payload = _tool_result_data(chat_log.content[2])["result"]
+        if previous_result == "small result":
+            assert previous_payload == previous_result
+        else:
+            assert previous_payload["tool_result_snapshot"] is True
+            assert previous_payload["snapshot_id"] != payload["snapshot_id"]
+            page = entity.entry.runtime_data.tool_snapshots.browse(
+                RecallSnapshotScope("agent", "conversation"),
+                previous_payload["snapshot_id"],
+                1,
+            )
+            assert page is not None
+            assert "old report" in page.memories[0]["text"]
+        request_results = [
+            json.loads(message["content"])
+            for message in request["messages"]
+            if message["role"] == "tool"
+        ]
+        assert request_results == [
+            _tool_result_data(chat_log.content[2]),
+            _tool_result_data(chat_log.content[-1]),
+        ]
     entity._truncate_message_history.assert_not_awaited()

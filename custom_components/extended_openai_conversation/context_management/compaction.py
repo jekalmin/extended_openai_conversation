@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections import Counter
 from collections.abc import Mapping
 from dataclasses import dataclass
 import json
@@ -167,14 +168,14 @@ def _intra_turn_reduction(
             index += 1
             continue
 
-        tool_call_ids = {tool_call.id for tool_call in content.tool_calls}
-        result_ids: set[str] = set()
+        tool_call_ids = Counter(tool_call.id for tool_call in content.tool_calls)
+        result_ids: Counter[str] = Counter()
         end = index + 1
         while end < len(contents):
             result = contents[end]
             if not isinstance(result, conversation.ToolResultContent):
                 break
-            result_ids.add(result.tool_call_id)
+            result_ids[result.tool_call_id] += 1
             end += 1
         if tool_call_ids and tool_call_ids <= result_ids:
             exchange_ranges.append((index, end))

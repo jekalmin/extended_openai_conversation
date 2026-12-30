@@ -103,10 +103,10 @@ def paginate_tool_messages(
     request_tokens: int,
     ttl_turns: int | None,
     ttl_time: timedelta,
-) -> dict[str, dict[str, Any]]:
-    """Snapshot large results and retain at most one page in active context."""
-    candidates: list[tuple[Any, str, dict[str, Any] | None]] = []
-    for message in messages:
+) -> dict[int, dict[str, Any]]:
+    """Snapshot large results and return replacements by request-message position."""
+    candidates: list[tuple[int, Any, str, dict[str, Any] | None]] = []
+    for message_index, message in enumerate(messages):
         if message.get("role") != "tool" or not isinstance(message.get("content"), str):
             continue
         text = message["content"]
@@ -118,20 +118,20 @@ def paginate_tool_messages(
             else None
         )
         if existing is not None or _estimate_serialized_tokens(text) > page_tokens:
-            candidates.append((message, text, existing))
+            candidates.append((message_index, message, text, existing))
 
     if not candidates:
         return {}
     # Budget against the fully rendered prompt and schemas, without the large
     # results, so a page cannot consume space needed by the request itself.
-    for message, _text, _existing in candidates:
+    for _message_index, message, _text, _existing in candidates:
         message["content"] = ""
     available = request_tokens - _estimate_serialized_tokens(
         {"messages": messages, "tools": tools}
     )
     budget = min(page_tokens, max(1, available // len(candidates) - 32))
-    replacements: dict[str, dict[str, Any]] = {}
-    for index, (message, text, existing) in enumerate(candidates):
+    replacements: dict[int, dict[str, Any]] = {}
+    for index, (message_index, message, text, existing) in enumerate(candidates):
         if existing is None:
             try:
                 payload = snapshot_tool_result(
@@ -154,5 +154,5 @@ def paginate_tool_messages(
             payload = released_tool_result(payload)
         replacement = {"result": payload}
         message["content"] = json.dumps(replacement, ensure_ascii=False)
-        replacements[message["tool_call_id"]] = replacement
+        replacements[message_index] = replacement
     return replacements

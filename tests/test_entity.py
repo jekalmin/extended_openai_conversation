@@ -6,11 +6,8 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, PropertyMock, patch
 
-from openai.types.chat import (
-    ChatCompletionContentPartImageParam,
-    ChatCompletionContentPartInputAudioParam,
-)
 import probatio as vol
+import pytest
 
 from custom_components.extended_openai_conversation.const import (
     CONF_CONTEXT_COMPACTION_INTRA_TURN,
@@ -388,7 +385,12 @@ async def test_mcp_context_messages_skip_manager_without_assigned_servers():
     manager.assert_not_called()
 
 
-async def _collect_stream_deltas(chunks: list[SimpleNamespace]) -> list[dict]:
+async def _collect_stream_deltas(
+    chunks: list[SimpleNamespace],
+    *,
+    history: list | None = None,
+    used_tool_call_ids: set[str] | None = None,
+) -> list[dict]:
     """Feed fake chunks through _transform_stream and return yielded deltas."""
 
     async def _stream():
@@ -397,7 +399,13 @@ async def _collect_stream_deltas(chunks: list[SimpleNamespace]) -> list[dict]:
 
     entity = _entity_for_stream()
     chat_log = MagicMock()
-    return [delta async for delta in entity._transform_stream(chat_log, _stream())]
+    chat_log.content = history or []
+    return [
+        delta
+        async for delta in entity._transform_stream(
+            chat_log, _stream(), used_tool_call_ids=used_tool_call_ids
+        )
+    ]
 
 
 def test_encode_attachments_reads_and_base64_encodes_image(tmp_path: Path):
@@ -640,20 +648,14 @@ def test_convert_content_to_param_places_media_after_all_tool_results():
         tool_name="capture_two",
         data={"result": "image attached"},
     )
-    media_parts: dict[
-        str,
-        list[
-            ChatCompletionContentPartImageParam
-            | ChatCompletionContentPartInputAudioParam
-        ],
-    ] = {
-        "call_1": [
+    media_parts = {
+        first.tool_call_id: [
             {
                 "type": "image_url",
                 "image_url": {"url": "data:image/png;base64,Zmlyc3Q="},
             }
         ],
-        "call_2": [
+        second.tool_call_id: [
             {
                 "type": "input_audio",
                 "input_audio": {"data": "c2Vjb25k", "format": "wav"},
@@ -666,9 +668,9 @@ def test_convert_content_to_param_places_media_after_all_tool_results():
     assert [message["role"] for message in messages] == ["tool", "tool", "user"]
     assert messages[2]["content"] == [
         {"type": "text", "text": "Media returned by tool capture_one:"},
-        media_parts["call_1"][0],
+        media_parts[first.tool_call_id][0],
         {"type": "text", "text": "Media returned by tool capture_two:"},
-        media_parts["call_2"][0],
+        media_parts[second.tool_call_id][0],
     ]
 
 
@@ -899,6 +901,188 @@ async def test_transform_stream_omits_native_without_provider_metadata():
 
     assert all("native" not in delta for delta in deltas)
     assert any("tool_calls" in delta for delta in deltas)
+
+
+@pytest.mark.parametrize(
+    "provider_ids",
+    [
+        [None, None],
+        ["", ""],
+        ["repeat", "repeat"],
+        ["reserved_call", "reserved_result"],
+        ["valid_a", "valid_b"],
+    ],
+)
+@pytest.mark.parametrize("separate_batches", [False, True])
+@pytest.mark.parametrize("shorten_ids", [False, True])
+async def test_transform_stream_normalizes_ids_and_preserves_metadata(
+    provider_ids, separate_batches, shorten_ids
+):
+    """History and prior emitted batches reserve IDs; native metadata uses repaired IDs."""
+    history = [
+        conversation.AssistantContent(
+            agent_id="agent",
+            tool_calls=[
+                llm.ToolInput(id="reserved_call", tool_name="old", tool_args={})
+            ],
+        ),
+        _make_tool_result_content("agent", "reserved_result", "old", {}),
+    ]
+    signatures = [
+        {"google": {"thought_signature": f"sig-{index}"}} for index in range(2)
+    ]
+    chunks = []
+    for index, provider_id in enumerate(provider_ids):
+        chunks.append(
+            _stream_chunk(
+                tool_calls=[
+                    _tool_call_delta(
+                        0 if separate_batches else index,
+                        tool_call_id=provider_id,
+                        name=f"tool_{index}",
+                        arguments="{}",
+                        extra_content=signatures[index],
+                    )
+                ],
+                finish_reason="tool_calls" if separate_batches else None,
+            )
+        )
+    if not separate_batches:
+        chunks.append(_stream_chunk(finish_reason="tool_calls"))
+    deltas = await _collect_stream_deltas(chunks, history=history)
+    calls = [call for delta in deltas for call in delta.get("tool_calls", [])]
+    ids = [call.id for call in calls]
+    assert len(set(ids)) == 2
+    reserved = {"reserved_call", "reserved_result", ""}
+    for provider_id, normalized_id in zip(provider_ids, ids, strict=True):
+        if provider_id and provider_id not in reserved:
+            assert normalized_id == provider_id
+        else:
+            assert normalized_id not in reserved
+            assert len(normalized_id) == 26  # HA-generated ULID
+        reserved.add(normalized_id)
+    native_deltas = [delta["native"] for delta in deltas if "native" in delta]
+    assert len(native_deltas) == 1
+    native = native_deltas[0]
+    assert native["tool_call_extra_content_by_id"] == dict(
+        zip(ids, signatures, strict=True)
+    )
+    content = conversation.AssistantContent(
+        agent_id="agent", tool_calls=calls, native=native
+    )
+    results = [
+        _make_tool_result_content("agent", call.id, call.tool_name, {})
+        for call in calls
+    ]
+    messages = _convert_content_to_param([content, *results], shorten_ids)
+    assert [call["id"] for call in messages[0]["tool_calls"]] == [
+        message["tool_call_id"] for message in messages[1:]
+    ]
+    assert [call["extra_content"] for call in messages[0]["tool_calls"]] == signatures
+    assert [call.id for call in calls] == ids  # Serialization never mutates history.
+
+
+async def test_generated_tool_id_does_not_take_history_or_another_provider_id():
+    """Even an unlucky generated ID cannot rename an unrelated valid call."""
+    chunks = [
+        _stream_chunk(
+            tool_calls=[
+                _tool_call_delta(0, name="missing", arguments="{}"),
+                _tool_call_delta(1, tool_call_id="valid", name="valid", arguments="{}"),
+            ],
+            finish_reason="tool_calls",
+        )
+    ]
+    history = [_make_tool_result_content("agent", "reserved", "old", {})]
+    with patch(
+        "homeassistant.helpers.llm.ulid_now",
+        side_effect=["reserved", "valid", "fresh"],
+    ):
+        deltas = await _collect_stream_deltas(chunks, history=history)
+    calls = [call for delta in deltas for call in delta.get("tool_calls", [])]
+    assert [call.id for call in calls] == ["fresh", "valid"]
+
+
+async def test_valid_provider_id_does_not_generate_an_unused_ulid():
+    """Well-formed calls use their provider ID without invoking HA's factory."""
+    chunks = [
+        _stream_chunk(
+            tool_calls=[
+                _tool_call_delta(
+                    0,
+                    tool_call_id="valid",
+                    name="capture",
+                    arguments="{}",
+                )
+            ],
+            finish_reason="tool_calls",
+        )
+    ]
+    with patch("homeassistant.helpers.llm.ulid_now") as generate:
+        deltas = await _collect_stream_deltas(chunks)
+    generate.assert_not_called()
+    call = next(delta["tool_calls"][0] for delta in deltas if "tool_calls" in delta)
+    assert call.id == "valid"
+
+
+async def test_transform_stream_uses_late_id_and_metadata_before_finishing_call():
+    """Do not normalize before all streamed fragments of a call have arrived."""
+    signature = {"google": {"thought_signature": "late signature"}}
+    deltas = await _collect_stream_deltas(
+        [
+            _stream_chunk(
+                tool_calls=[_tool_call_delta(0, name="capture", arguments="{")]
+            ),
+            _stream_chunk(
+                tool_calls=[
+                    _tool_call_delta(
+                        0,
+                        tool_call_id="late_id",
+                        arguments="}",
+                        model_extra={"extra_content": signature},
+                    )
+                ],
+                finish_reason="tool_calls",
+            ),
+        ]
+    )
+    call = next(delta["tool_calls"][0] for delta in deltas if "tool_calls" in delta)
+    assert call.id == "late_id"
+    assert deltas[-1] == {
+        "native": {"tool_call_extra_content_by_id": {"late_id": signature}}
+    }
+
+
+async def test_turn_ids_remain_reserved_after_compaction_removes_their_history():
+    """Removing a result cannot make its still-live media key reusable this turn."""
+    used_ids = set()
+    chunks = [
+        _stream_chunk(
+            tool_calls=[
+                _tool_call_delta(
+                    0,
+                    tool_call_id="repeated",
+                    name="capture",
+                    arguments="{}",
+                )
+            ],
+            finish_reason="tool_calls",
+        )
+    ]
+    first = await _collect_stream_deltas(chunks, used_tool_call_ids=used_ids)
+    first_id = next(
+        delta["tool_calls"][0].id for delta in first if "tool_calls" in delta
+    )
+    # Empty history models compaction removing the earlier call and result.
+    second = await _collect_stream_deltas(
+        chunks, history=[], used_tool_call_ids=used_ids
+    )
+    second_id = next(
+        delta["tool_calls"][0].id for delta in second if "tool_calls" in delta
+    )
+    assert first_id == "repeated"
+    assert second_id != first_id
+    assert {first_id, second_id} <= used_ids
 
 
 def test_assistant_text_only_content_unchanged():
