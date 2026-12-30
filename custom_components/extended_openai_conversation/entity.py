@@ -21,8 +21,7 @@ from openai.types.chat import (
     ChatCompletionUserMessageParam,
 )
 import orjson
-import voluptuous as vol
-from voluptuous_openapi import convert
+import probatio as vol
 
 from homeassistant.components import conversation
 from homeassistant.config_entries import ConfigSubentry
@@ -33,6 +32,7 @@ from homeassistant.helpers.entity import Entity
 from homeassistant.util import slugify
 
 from .const import (
+    CONF_BASE_URL,
     CONF_CHAT_MODEL,
     CONF_CONTEXT_THRESHOLD,
     CONF_CONTEXT_TRUNCATE_STRATEGY,
@@ -59,7 +59,7 @@ from .const import (
 )
 from .exceptions import FunctionNotFound, ParseArgumentsFailed, TokenLengthExceededError
 from .functions import get_function
-from .helpers import get_model_config
+from .helpers import async_create_chat_completion, get_model_config
 
 if TYPE_CHECKING:
     from . import ExtendedOpenAIConfigEntry
@@ -69,42 +69,7 @@ _LOGGER = logging.getLogger(__name__)
 # Max number of back and forth with the LLM to generate a response
 MAX_TOOL_ITERATIONS = 20
 
-
-def _tool_result_data(content: conversation.ToolResultContent) -> Any:
-    """Return the data of a tool result across Home Assistant versions.
-
-    Home Assistant 2026.10 replaced ``ToolResultContent.tool_result`` with
-    ``ToolResultContent.result`` (an ``llm.ToolResult``) and deprecated the old
-    attribute.
-    """
-    result = getattr(content, "result", None)
-    if result is not None:
-        return result.data
-    return content.tool_result
-
-
-def _make_tool_result_content(
-    agent_id: str, tool_call_id: str, tool_name: str, data: dict[str, Any]
-) -> conversation.ToolResultContent:
-    """Build a ToolResultContent across Home Assistant versions.
-
-    Home Assistant 2026.10 requires ``result=llm.ToolResult(...)`` and no longer
-    accepts the ``tool_result`` keyword.
-    """
-    if hasattr(llm, "ToolResult"):
-        return conversation.ToolResultContent(
-            agent_id=agent_id,
-            tool_call_id=tool_call_id,
-            tool_name=tool_name,
-            result=llm.ToolResult(data=data),
-        )
-    # Home Assistant before 2026.10
-    return conversation.ToolResultContent(  # type: ignore[call-arg]
-        agent_id=agent_id,
-        tool_call_id=tool_call_id,
-        tool_name=tool_name,
-        tool_result=data,
-    )
+_NATIVE_TOOL_CALL_EXTRA_CONTENT_KEY = "tool_call_extra_content_by_id"
 
 
 def _shorten_tool_call_id(tool_call_id: str) -> str:
@@ -112,6 +77,36 @@ def _shorten_tool_call_id(tool_call_id: str) -> str:
     import hashlib
 
     return hashlib.sha256(tool_call_id.encode()).hexdigest()[:9]
+
+
+def _extract_extra_content(value: Any) -> dict[str, Any] | None:
+    """Extract opaque provider-specific extra_content from an SDK response model."""
+    extra_content = getattr(value, "extra_content", None)
+    if isinstance(extra_content, dict):
+        return extra_content
+
+    model_extra = getattr(value, "model_extra", None)
+    if isinstance(model_extra, dict):
+        extra_content = model_extra.get("extra_content")
+        if isinstance(extra_content, dict):
+            return extra_content
+
+    return None
+
+
+def _get_tool_call_extra_content(
+    native: Any, tool_call_id: str
+) -> dict[str, Any] | None:
+    """Return provider metadata stored in an AssistantContent native payload."""
+    if not isinstance(native, dict):
+        return None
+
+    extra_content_by_id = native.get(_NATIVE_TOOL_CALL_EXTRA_CONTENT_KEY)
+    if not isinstance(extra_content_by_id, dict):
+        return None
+
+    extra_content = extra_content_by_id.get(tool_call_id)
+    return extra_content if isinstance(extra_content, dict) else None
 
 
 def _adjust_schema(schema: dict[str, Any]) -> None:
@@ -143,7 +138,7 @@ def _format_structured_output(
     schema: vol.Schema, llm_api: llm.APIInstance | None
 ) -> dict[str, Any]:
     """Format the schema to be compatible with OpenAI API."""
-    result: dict[str, Any] = convert(
+    result: dict[str, Any] = vol.to_openapi(
         schema,
         custom_serializer=(
             llm_api.custom_serializer if llm_api else llm.selector_serializer
@@ -153,6 +148,33 @@ def _format_structured_output(
     _adjust_schema(result)
 
     return result
+
+
+def _make_tool_result_content(
+    agent_id: str, tool_call_id: str, tool_name: str, data: dict[str, Any]
+) -> conversation.ToolResultContent:
+    """Build a ToolResultContent across HA versions.
+
+    HA 2026.10 replaced the `tool_result` dict field with `result`, an
+    `llm.ToolResult` wrapper; older versions only accept `tool_result`.
+    """
+    tool_result_cls = getattr(llm, "ToolResult", None)
+    payload: dict[str, Any] = (
+        {"result": tool_result_cls(data=data)}
+        if tool_result_cls is not None
+        else {"tool_result": data}
+    )
+    return conversation.ToolResultContent(
+        agent_id=agent_id, tool_call_id=tool_call_id, tool_name=tool_name, **payload
+    )
+
+
+def _tool_result_data(content: conversation.ToolResultContent) -> Any:
+    """Return a tool result's data, avoiding HA 2026.10's deprecated accessor."""
+    result = getattr(content, "result", None)
+    if result is not None:
+        return result.data
+    return content.tool_result
 
 
 def _render_extra_body(
@@ -272,19 +294,30 @@ def _convert_content_to_param(
             if content.content:
                 msg["content"] = content.content
             if content.tool_calls:
-                msg["tool_calls"] = [
-                    {
-                        "id": _shorten_tool_call_id(tool_call.id)
-                        if shorten_tool_call_id
-                        else tool_call.id,
+                serialized_tool_calls: list[Any] = []
+                for tool_call in content.tool_calls:
+                    serialized_tool_call: dict[str, Any] = {
+                        "id": (
+                            _shorten_tool_call_id(tool_call.id)
+                            if shorten_tool_call_id
+                            else tool_call.id
+                        ),
                         "type": "function",
                         "function": {
                             "name": tool_call.tool_name,
                             "arguments": json.dumps(tool_call.tool_args),
                         },
                     }
-                    for tool_call in content.tool_calls
-                ]
+
+                    extra_content = _get_tool_call_extra_content(
+                        content.native, tool_call.id
+                    )
+                    if extra_content is not None:
+                        serialized_tool_call["extra_content"] = extra_content
+
+                    serialized_tool_calls.append(serialized_tool_call)
+
+                msg["tool_calls"] = serialized_tool_calls
             # Some OpenAI-compatible APIs (like Mistral) reject empty tool_calls arrays
             # Remove tool_calls field if it's an empty array to maintain compatibility
             if msg.get("tool_calls") == []:
@@ -329,6 +362,9 @@ class ExtendedOpenAIBaseLLMEntity(Entity):
             model=subentry.data.get(CONF_CHAT_MODEL, DEFAULT_CHAT_MODEL),
             entry_type=dr.DeviceEntryType.SERVICE,
         )
+        # Request parameters the API has rejected, per model, so later
+        # requests skip them instead of failing first
+        self._unsupported_params: dict[str, set[str]] = {}
 
     @property
     def _client(self) -> AsyncClient:
@@ -357,7 +393,7 @@ class ExtendedOpenAIBaseLLMEntity(Entity):
         )
 
         # Get model-specific configuration
-        model_config = get_model_config(model)
+        model_config = get_model_config(model, self.entry.data.get(CONF_BASE_URL))
 
         # Encoding reads attachment files from disk - run in an executor, and
         # do it once up front since chat_log.content only grows (attachments
@@ -453,7 +489,9 @@ class ExtendedOpenAIBaseLLMEntity(Entity):
 
             _LOGGER.info("Prompt for %s: %s", model, json.dumps(messages))
 
-            stream = await self._client.chat.completions.create(
+            stream = await async_create_chat_completion(
+                self._client,
+                self._unsupported_params.setdefault(model, set()),
                 messages=messages,
                 **api_kwargs,
                 **tool_kwargs,
@@ -515,6 +553,12 @@ class ExtendedOpenAIBaseLLMEntity(Entity):
     ]:
         """Transform OpenAI stream to Home Assistant format."""
         current_tool_calls: dict[int, dict[str, Any]] = {}
+        # Collect provider metadata across the whole response and attach it
+        # once. HA only allows AssistantContent.native to be set a single time
+        # per message; yielding native on every tool_calls finish_reason would
+        # raise RuntimeError on loosely compatible servers that emit that
+        # finish reason more than once.
+        tool_call_extra_content_by_id: dict[str, dict[str, Any]] = {}
         first_chunk = True
 
         async for chunk in result:
@@ -568,6 +612,13 @@ class ExtendedOpenAIBaseLLMEntity(Entity):
                             "arguments": "",
                         }
 
+                    if tool_call_delta.id:
+                        current_tool_calls[idx]["id"] = tool_call_delta.id
+
+                    extra_content = _extract_extra_content(tool_call_delta)
+                    if extra_content is not None:
+                        current_tool_calls[idx]["extra_content"] = extra_content
+
                     if tool_call_delta.function:
                         if tool_call_delta.function.name:
                             current_tool_calls[idx]["name"] = (
@@ -587,6 +638,11 @@ class ExtendedOpenAIBaseLLMEntity(Entity):
                         args = json.loads(tool_call["arguments"])
                     except json.JSONDecodeError as err:
                         raise ParseArgumentsFailed(tool_call["arguments"]) from err
+
+                    extra_content = tool_call.get("extra_content")
+                    if tool_call["id"] and extra_content is not None:
+                        tool_call_extra_content_by_id[tool_call["id"]] = extra_content
+
                     tool_calls_list.append(
                         llm.ToolInput(
                             id=tool_call["id"],
@@ -605,6 +661,13 @@ class ExtendedOpenAIBaseLLMEntity(Entity):
 
             if choice.finish_reason == "stop":
                 break
+
+        if not first_chunk and tool_call_extra_content_by_id:
+            yield {
+                "native": {
+                    _NATIVE_TOOL_CALL_EXTRA_CONTENT_KEY: tool_call_extra_content_by_id
+                }
+            }
 
     async def _execute_function_tool(
         self,

@@ -1,90 +1,293 @@
-"""Tests for helper functions."""
+"""Tests for model parameter selection and unsupported-parameter fallback."""
 
-from unittest.mock import MagicMock, patch
+import json
+from typing import Any
 
-from custom_components.extended_openai_conversation import helpers
+import httpx2
+from openai import AsyncOpenAI, BadRequestError
+import pytest
+
+from custom_components.extended_openai_conversation.helpers import (
+    async_create_chat_completion,
+    get_model_config,
+)
+
+OPENAI_URL = "https://api.openai.com/v1"
+OLLAMA_URL = "http://localhost:11434/v1"
+AZURE_URL = "https://example.openai.azure.com"
+
+# Verbatim error body OpenAI returned for gpt-6.1-sol (issue #22)
+MAX_TOKENS_REJECTED = {
+    "error": {
+        "message": "Unsupported parameter: 'max_tokens' is not supported with this model. Use 'max_completion_tokens' instead.",
+        "type": "invalid_request_error",
+        "param": "max_tokens",
+        "code": "unsupported_parameter",
+    }
+}
+
+# Verbatim error body OpenAI returned for gpt-6.1-sol with tools (issue #22)
+REASONING_EFFORT_WITH_TOOLS_REJECTED = {
+    "error": {
+        "message": "Function tools with reasoning_effort are not supported for gpt-6.1-sol in /v1/chat/completions. To use function tools, use /v1/responses or set reasoning_effort to 'none'.",
+        "type": "invalid_request_error",
+        "param": "reasoning_effort",
+        "code": None,
+    }
+}
+
+TOOLS = [{"type": "function", "function": {"name": "f"}}]
+
+COMPLETION = {
+    "id": "chatcmpl-1",
+    "object": "chat.completion",
+    "created": 0,
+    "model": "gpt-6.1-sol",
+    "choices": [
+        {
+            "index": 0,
+            "message": {"role": "assistant", "content": "ok"},
+            "finish_reason": "stop",
+        }
+    ],
+}
 
 
-class TestGetAuthenticatedClient:
-    """Test get_authenticated_client http client selection."""
+def _rejection(param: str, code: str = "unsupported_parameter") -> dict:
+    return {
+        "error": {
+            "message": f"Unsupported: '{param}'",
+            "type": "invalid_request_error",
+            "param": param,
+            "code": code,
+        }
+    }
 
-    async def test_follow_redirects_uses_dedicated_client(self, hass):
-        """When enabled, a redirect-following httpx client is passed to the SDK."""
-        redirect_client = MagicMock(name="redirect_client")
-        shared_client = MagicMock(name="shared_client")
 
-        with (
-            patch.object(
-                helpers, "create_async_httpx_client", return_value=redirect_client
-            ) as mock_create,
-            patch.object(
-                helpers, "get_async_client", return_value=shared_client
-            ) as mock_get,
-            patch.object(helpers, "AsyncOpenAI") as mock_openai,
-        ):
-            await helpers.get_authenticated_client(
-                hass=hass,
-                api_key="test-key",
-                base_url="https://example.com/v1",
-                api_version=None,
-                organization=None,
-                api_provider="openai",
-                skip_authentication=True,
-                follow_redirects=True,
-            )
+class FakeOpenAI:
+    """Fake OpenAI server that rejects a fixed set of request parameters.
 
-        mock_create.assert_called_once_with(hass, follow_redirects=True)
-        mock_get.assert_not_called()
-        assert mock_openai.call_args.kwargs["http_client"] is redirect_client
+    A parameter listed in accepted is only rejected when sent with a
+    different value.
+    """
 
-    async def test_default_reuses_shared_client(self, hass):
-        """By default, the HA shared httpx client (no redirects) is reused."""
-        redirect_client = MagicMock(name="redirect_client")
-        shared_client = MagicMock(name="shared_client")
+    def __init__(
+        self, rejected: dict[str, dict], accepted: dict[str, Any] | None = None
+    ) -> None:
+        self.rejected = rejected
+        self.accepted = accepted or {}
+        self.requests: list[dict] = []
 
-        with (
-            patch.object(
-                helpers, "create_async_httpx_client", return_value=redirect_client
-            ) as mock_create,
-            patch.object(
-                helpers, "get_async_client", return_value=shared_client
-            ) as mock_get,
-            patch.object(helpers, "AsyncOpenAI") as mock_openai,
-        ):
-            await helpers.get_authenticated_client(
-                hass=hass,
-                api_key="test-key",
-                base_url="https://example.com/v1",
-                api_version=None,
-                organization=None,
-                api_provider="openai",
-                skip_authentication=True,
-            )
+    def handle(self, request: httpx2.Request) -> httpx2.Response:
+        body = json.loads(request.content)
+        self.requests.append(body)
+        for param, error in self.rejected.items():
+            if param in body and body[param] != self.accepted.get(param, object()):
+                return httpx2.Response(400, json=error)
+        return httpx2.Response(200, json=COMPLETION)
 
-        mock_get.assert_called_once_with(hass)
-        mock_create.assert_not_called()
-        assert mock_openai.call_args.kwargs["http_client"] is shared_client
+    def client(self) -> AsyncOpenAI:
+        return AsyncOpenAI(
+            api_key="test",
+            base_url=OPENAI_URL,
+            max_retries=0,
+            http_client=httpx2.AsyncClient(transport=httpx2.MockTransport(self.handle)),
+        )
 
-    async def test_follow_redirects_applies_to_azure_client(self, hass):
-        """The flag also applies to the Azure client branch."""
-        redirect_client = MagicMock(name="redirect_client")
 
-        with (
-            patch.object(
-                helpers, "create_async_httpx_client", return_value=redirect_client
-            ) as mock_create,
-            patch.object(helpers, "AsyncAzureOpenAI") as mock_azure,
-        ):
-            await helpers.get_authenticated_client(
-                hass=hass,
-                api_key="test-key",
-                base_url="https://example.openai.azure.com",
-                api_version="2024-02-01",
-                organization=None,
-                api_provider="azure",
-                skip_authentication=True,
-                follow_redirects=True,
-            )
+def _kwargs(**params) -> dict:
+    return {
+        "model": "gpt-6.1-sol",
+        "messages": [{"role": "user", "content": "hi"}],
+        **params,
+    }
 
-        mock_create.assert_called_once_with(hass, follow_redirects=True)
-        assert mock_azure.call_args.kwargs["http_client"] is redirect_client
+
+@pytest.mark.parametrize(
+    "model",
+    [
+        "gpt-6.1-sol",
+        "gpt-5",
+        "gpt-5.2-mini",
+        "gpt-10",
+        "o1",
+        "o3-mini",
+        "o5",
+        "openai/gpt-6",
+    ],
+)
+def test_reasoning_models_use_max_completion_tokens(model):
+    config = get_model_config(model, OLLAMA_URL)
+
+    assert config["supports_max_completion_tokens"]
+    assert not config["supports_max_tokens"]
+    assert config["supports_reasoning_effort"]
+    assert not config["supports_temperature"]
+
+
+@pytest.mark.parametrize(
+    "model", ["gpt-4o", "gpt-4.1-mini", "gpt-3.5-turbo", "chatgpt-4o-latest"]
+)
+def test_older_models_are_not_reasoning_models(model):
+    assert not get_model_config(model, OLLAMA_URL)["supports_reasoning_effort"]
+
+
+@pytest.mark.parametrize("base_url", [None, OPENAI_URL])
+def test_unknown_model_on_openai_uses_max_completion_tokens(base_url):
+    config = get_model_config("some-future-model", base_url)
+
+    assert config["supports_max_completion_tokens"]
+    assert not config["supports_max_tokens"]
+    assert config["supports_temperature"]
+
+
+@pytest.mark.parametrize("base_url", [OLLAMA_URL, AZURE_URL])
+def test_unknown_model_elsewhere_uses_max_tokens(base_url):
+    config = get_model_config("qwen3:8b", base_url)
+
+    assert config["supports_max_tokens"]
+    assert not config["supports_max_completion_tokens"]
+
+
+async def test_rejected_max_tokens_retries_with_max_completion_tokens():
+    server = FakeOpenAI({"max_tokens": MAX_TOKENS_REJECTED})
+    unsupported: set[str] = set()
+
+    response = await async_create_chat_completion(
+        server.client(), unsupported, **_kwargs(max_tokens=500)
+    )
+
+    assert response.choices[0].message.content == "ok"
+    assert len(server.requests) == 2
+    assert "max_tokens" not in server.requests[1]
+    assert server.requests[1]["max_completion_tokens"] == 500
+    assert unsupported == {"max_tokens"}
+
+
+async def test_remembered_rejection_is_applied_before_first_request():
+    server = FakeOpenAI({"max_tokens": MAX_TOKENS_REJECTED})
+
+    await async_create_chat_completion(
+        server.client(), {"max_tokens"}, **_kwargs(max_tokens=500)
+    )
+
+    assert len(server.requests) == 1
+    assert server.requests[0]["max_completion_tokens"] == 500
+
+
+async def test_unsupported_sampling_value_is_dropped():
+    server = FakeOpenAI({"temperature": _rejection("temperature", "unsupported_value")})
+    unsupported: set[str] = set()
+
+    await async_create_chat_completion(
+        server.client(), unsupported, **_kwargs(temperature=0.5, top_p=1)
+    )
+
+    assert "temperature" not in server.requests[-1]
+    assert server.requests[-1]["top_p"] == 1
+    assert unsupported == {"temperature"}
+
+
+async def test_both_token_params_rejected_gives_up_without_looping():
+    server = FakeOpenAI(
+        {
+            "max_tokens": MAX_TOKENS_REJECTED,
+            "max_completion_tokens": _rejection("max_completion_tokens"),
+        }
+    )
+
+    await async_create_chat_completion(
+        server.client(), set(), **_kwargs(max_tokens=500)
+    )
+
+    assert len(server.requests) == 3
+    assert "max_tokens" not in server.requests[-1]
+    assert "max_completion_tokens" not in server.requests[-1]
+
+
+async def test_other_bad_requests_are_raised_without_retry():
+    server = FakeOpenAI({"messages": _rejection("messages", "invalid_value")})
+
+    with pytest.raises(BadRequestError):
+        await async_create_chat_completion(server.client(), set(), **_kwargs())
+
+    assert len(server.requests) == 1
+
+
+async def test_rejected_param_outside_allowlist_is_not_dropped():
+    server = FakeOpenAI({"tools": _rejection("tools")})
+
+    with pytest.raises(BadRequestError):
+        await async_create_chat_completion(
+            server.client(),
+            set(),
+            **_kwargs(tools=TOOLS),
+        )
+
+    assert len(server.requests) == 1
+
+
+async def test_reasoning_effort_rejected_with_tools_retries_with_none():
+    server = FakeOpenAI(
+        {"reasoning_effort": REASONING_EFFORT_WITH_TOOLS_REJECTED},
+        accepted={"reasoning_effort": "none"},
+    )
+    unsupported: set[str] = set()
+
+    response = await async_create_chat_completion(
+        server.client(), unsupported, **_kwargs(reasoning_effort="low", tools=TOOLS)
+    )
+
+    assert response.choices[0].message.content == "ok"
+    assert len(server.requests) == 2
+    assert server.requests[1]["reasoning_effort"] == "none"
+    assert server.requests[1]["tools"] == TOOLS
+
+
+async def test_reasoning_effort_with_tools_rejection_is_remembered():
+    server = FakeOpenAI(
+        {"reasoning_effort": REASONING_EFFORT_WITH_TOOLS_REJECTED},
+        accepted={"reasoning_effort": "none"},
+    )
+    unsupported: set[str] = set()
+    client = server.client()
+
+    await async_create_chat_completion(
+        client, unsupported, **_kwargs(reasoning_effort="low", tools=TOOLS)
+    )
+    await async_create_chat_completion(
+        client, unsupported, **_kwargs(reasoning_effort="low", tools=TOOLS)
+    )
+
+    assert len(server.requests) == 3
+    assert server.requests[2]["reasoning_effort"] == "none"
+
+
+async def test_reasoning_effort_kept_without_tools_after_tools_rejection():
+    server = FakeOpenAI(
+        {"reasoning_effort": REASONING_EFFORT_WITH_TOOLS_REJECTED},
+        accepted={"reasoning_effort": "none"},
+    )
+    unsupported: set[str] = set()
+    client = server.client()
+
+    await async_create_chat_completion(
+        client, unsupported, **_kwargs(reasoning_effort="low", tools=TOOLS)
+    )
+    server.rejected = {}
+    await async_create_chat_completion(
+        client, unsupported, **_kwargs(reasoning_effort="high")
+    )
+
+    assert server.requests[-1]["reasoning_effort"] == "high"
+
+
+async def test_reasoning_effort_none_rejected_with_tools_is_raised():
+    server = FakeOpenAI({"reasoning_effort": REASONING_EFFORT_WITH_TOOLS_REJECTED})
+
+    with pytest.raises(BadRequestError):
+        await async_create_chat_completion(
+            server.client(), set(), **_kwargs(reasoning_effort="none", tools=TOOLS)
+        )
+
+    assert len(server.requests) == 1

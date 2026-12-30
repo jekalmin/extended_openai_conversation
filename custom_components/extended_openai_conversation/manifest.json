@@ -2,7 +2,8 @@
   "domain": "extended_openai_conversation",
   "name": "Extended OpenAI Conversation",
   "codeowners": [
-    "@jekalmin"
+    "@jekalmin",
+    "@jamietre"
   ],
   "config_flow": true,
   "dependencies": [
@@ -14,13 +15,12 @@
     "rest",
     "scrape"
   ],
-  "documentation": "https://github.com/jekalmin/extended_openai_conversation",
+  "documentation": "https://github.com/shopsD/extended_openai_conversation",
   "integration_type": "service",
   "iot_class": "cloud_polling",
-  "issue_tracker": "https://github.com/jekalmin/extended_openai_conversation/issues",
+  "issue_tracker": "https://github.com/shopsD/extended_openai_conversation/issues",
   "requirements": [
-    "openai>=2.21.0",
-    "voluptuous-openapi>=0.4.1"
+    "openai>=2.21.0"
   ],
   "version": "3.0.0"
 }

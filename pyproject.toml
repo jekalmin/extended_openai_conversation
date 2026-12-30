@@ -35,7 +35,7 @@ select = [
 
 ignore = [
     "E501",  # line too long
-    "B008",  # function call in argument default (voluptuous pattern)
+    "B008",  # function call in argument default (probatio/voluptuous pattern)
 ]
 
 [tool.ruff.lint.isort]
@@ -45,16 +45,25 @@ combine-as-imports = true
 split-on-trailing-comma = false
 
 [tool.ruff.lint.flake8-import-conventions.extend-aliases]
-voluptuous = "vol"
+probatio = "vol"
 "homeassistant.helpers.config_validation" = "cv"
 "homeassistant.helpers.device_registry" = "dr"
 "homeassistant.helpers.entity_registry" = "er"
 "homeassistant.util.dt" = "dt_util"
 
 [tool.pytest.ini_options]
+# HA core (2026.11+) aliases httpx to httpx2 in homeassistant/__init__.py and
+# raises if httpx was already imported. pytest-homeassistant-custom-component's
+# plugin imports respx (which imports httpx) before it imports homeassistant, so
+# early-load a homeassistant module to run the alias first. Not `-p
+# homeassistant`: that's the PHCC plugin's own entry-point name. Can likely be
+# dropped once PHCC is regenerated from a 2026.11 HA release.
+# tests.ha_dev_compat restores names HA core@dev removed that PHCC still
+# imports (see that module).
+addopts = "-p homeassistant.const -p tests.ha_dev_compat"
+pythonpath = ["."]
 testpaths = ["tests"]
 asyncio_mode = "auto"
-addopts = "-p homeassistant.const"
 
 [tool.mypy]
 python_version = "3.14"
