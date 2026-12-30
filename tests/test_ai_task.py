@@ -2,6 +2,8 @@
 
 from unittest.mock import AsyncMock, MagicMock
 
+import pytest
+
 from custom_components.extended_openai_conversation.ai_task import (
     ExtendedOpenAITaskEntity,
     async_setup_entry,
@@ -107,3 +109,60 @@ async def test_generate_data_provides_assigned_mcp_servers():
         "server_ids": ["weather"],
     }
     assert result.data == "done"
+
+
+@pytest.mark.parametrize("strategy", ["retrieve", "retrieve_compact"])
+async def test_generate_data_provides_context_recall_for_retrieval(strategy):
+    """AI tasks expose conversation recall when retrieval is configured."""
+    from custom_components.extended_openai_conversation.const import (
+        CONF_CONTEXT_TRUNCATE_STRATEGY,
+        CONF_EMBEDDINGS,
+    )
+
+    subentry = _mock_subentry("ai_task_data", "sub_1")
+    subentry.data = {CONF_CONTEXT_TRUNCATE_STRATEGY: strategy}
+    entry = MagicMock(entry_id="endpoint-1")
+    entry.data = {CONF_EMBEDDINGS: {}}
+    entity = ExtendedOpenAITaskEntity(entry, subentry)
+    entity._async_handle_chat_log = AsyncMock()
+    task = MagicMock(structure=None, name="test")
+    chat_log = MagicMock(
+        conversation_id="conversation-id",
+        content=[conversation.AssistantContent(agent_id="agent", content="done")],
+    )
+
+    await entity._async_generate_data(task, chat_log)
+
+    function_tools = entity._async_handle_chat_log.await_args.kwargs["function_tools"]
+    assert len(function_tools) == 2
+    assert function_tools[0]["spec"]["name"] == "context_recall"
+    assert function_tools[1]["spec"]["name"] == "browse_recalled_context"
+
+
+async def test_generate_data_provides_literal_context_search():
+    """AI tasks expose literal archived-message search when enabled."""
+    from custom_components.extended_openai_conversation.const import (
+        CONF_CONTEXT_TRUNCATE_STRATEGY,
+        CONTEXT_PRESERVATION_METHOD_KEYWORD,
+    )
+
+    subentry = _mock_subentry("ai_task_data", "sub_1")
+    subentry.data = {
+        CONF_CONTEXT_TRUNCATE_STRATEGY: [CONTEXT_PRESERVATION_METHOD_KEYWORD]
+    }
+    entry = MagicMock(entry_id="endpoint-1", data={})
+    entity = ExtendedOpenAITaskEntity(entry, subentry)
+    entity._async_handle_chat_log = AsyncMock()
+    task = MagicMock(structure=None, name="test")
+    chat_log = MagicMock(
+        conversation_id="conversation-id",
+        content=[conversation.AssistantContent(agent_id="agent", content="done")],
+    )
+
+    await entity._async_generate_data(task, chat_log)
+
+    function_tools = entity._async_handle_chat_log.await_args.kwargs["function_tools"]
+    assert [tool["spec"]["name"] for tool in function_tools] == [
+        "context_search",
+        "browse_recalled_context",
+    ]

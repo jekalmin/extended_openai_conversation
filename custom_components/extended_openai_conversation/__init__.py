@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
+from datetime import datetime, timedelta
 from functools import partial
 import logging
 from typing import Any, cast
@@ -15,14 +16,20 @@ from homeassistant.const import CONF_API_KEY, CONF_TOKEN, Platform
 from homeassistant.core import HomeAssistant
 from homeassistant.exceptions import ConfigEntryAuthFailed, ConfigEntryNotReady
 from homeassistant.helpers import config_validation as cv
+from homeassistant.helpers.aiohttp_client import async_get_clientsession
+from homeassistant.helpers.event import async_track_time_interval
 from homeassistant.helpers.typing import ConfigType
 
 from .const import (
     CONF_API_PROVIDER,
     CONF_API_VERSION,
     CONF_BASE_URL,
+    CONF_EMBEDDINGS,
     CONF_FOLLOW_REDIRECTS,
     CONF_ORGANIZATION,
+    CONF_RERANKER,
+    CONF_RERANKER_MODEL,
+    CONF_RERANKER_URL,
     CONF_SKIP_AUTHENTICATION,
     DEFAULT_API_PROVIDER,
     DEFAULT_FOLLOW_REDIRECTS,
@@ -30,9 +37,11 @@ from .const import (
     DOMAIN,
     SERVICE_TYPE_MCP,
 )
+from .context_management import EmbeddingMemoryStore, RerankerClient
 from .helpers import get_authenticated_client, get_service_type
 from .mcp_client import MCPClient, MCPServerConfig
 from .mcp_oauth import async_get_mcp_oauth_auth
+from .runtime import OpenAIServiceRuntime
 from .services import async_setup_services
 from .template import async_setup_templates, async_unload_templates
 
@@ -40,8 +49,9 @@ _LOGGER = logging.getLogger(__name__)
 
 PLATFORMS = [Platform.AI_TASK, Platform.CONVERSATION]
 CONFIG_SCHEMA = cv.config_entry_only_config_schema(DOMAIN)
+_CONTEXT_MEMORY_CLEANUP_INTERVAL = timedelta(hours=1)
 
-type ExtendedOpenAIConfigEntry = ConfigEntry[AsyncClient | MCPClient]
+type ExtendedOpenAIConfigEntry = ConfigEntry[OpenAIServiceRuntime | MCPClient]
 
 
 async def async_setup(hass: HomeAssistant, config: ConfigType) -> bool:
@@ -103,7 +113,60 @@ async def async_setup_entry(
     except OpenAIError as err:
         raise ConfigEntryNotReady(err) from err
 
-    entry.runtime_data = client
+    embedding_client: AsyncClient | None = None
+    embedding_memory = EmbeddingMemoryStore(hass, entry.entry_id)
+    reranker_client: RerankerClient | None = None
+    embeddings = entry.data.get(CONF_EMBEDDINGS)
+    if isinstance(embeddings, Mapping):
+        embedding_client = await get_authenticated_client(
+            hass=hass,
+            api_key=embeddings[CONF_API_KEY],
+            base_url=embeddings.get(CONF_BASE_URL),
+            api_version=None,
+            organization=None,
+            api_provider=None,
+            skip_authentication=True,
+        )
+    try:
+        await embedding_memory.async_cleanup_expired()
+    except Exception:  # pylint: disable=broad-except
+        _LOGGER.exception("Unable to clean expired context memory; setup will continue")
+
+    reranker = entry.data.get(CONF_RERANKER)
+    if isinstance(reranker, Mapping):
+        reranker_client = RerankerClient(
+            async_get_clientsession(hass),
+            endpoint_url=reranker[CONF_RERANKER_URL],
+            api_key=reranker[CONF_API_KEY],
+            model=reranker[CONF_RERANKER_MODEL],
+        )
+
+    entry.runtime_data = OpenAIServiceRuntime(
+        client=client,
+        embedding_client=embedding_client,
+        embedding_memory=embedding_memory,
+        reranker_client=reranker_client,
+    )
+    runtime = entry.runtime_data
+    context_memory = runtime.embedding_memory
+
+    if context_memory is not None:
+
+        async def _async_cleanup_context_memory(_: datetime) -> None:
+            """Discard expired persistent and in-memory context data."""
+            runtime.recall_snapshots.cleanup_expired()
+            try:
+                await context_memory.async_cleanup_expired()
+            except Exception:  # pylint: disable=broad-except
+                _LOGGER.exception("Unable to clean expired context memory")
+
+        entry.async_on_unload(
+            async_track_time_interval(
+                hass,
+                _async_cleanup_context_memory,
+                _CONTEXT_MEMORY_CLEANUP_INTERVAL,
+            )
+        )
 
     await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
     entry.async_on_unload(entry.add_update_listener(update_listener))

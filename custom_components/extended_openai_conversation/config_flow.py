@@ -7,6 +7,7 @@ from collections.abc import Mapping
 from contextlib import AbstractContextManager
 from dataclasses import replace
 import logging
+import math
 import types
 from typing import Any, override
 
@@ -41,6 +42,7 @@ from homeassistant.exceptions import (
     HomeAssistantError,
     UnknownImplementationError,
 )
+from homeassistant.helpers.aiohttp_client import async_get_clientsession
 from homeassistant.helpers.config_entry_oauth2_flow import (
     AbstractOAuth2FlowHandler,
     async_get_config_entry_implementation,
@@ -71,8 +73,27 @@ from .const import (
     CONF_API_VERSION,
     CONF_BASE_URL,
     CONF_CHAT_MODEL,
+    CONF_CLEAR_EMBEDDING_HISTORY,
+    CONF_CLEAR_INTRA_TURN_EMBEDDINGS,
+    CONF_CONTEXT_COMPACTION_INTRA_TURN,
+    CONF_CONTEXT_COMPACTION_PROMPT,
+    CONF_CONTEXT_COMPACTION_RECENT_TURNS,
+    CONF_CONTEXT_COMPACTION_TARGET,
+    CONF_CONTEXT_KEYWORD_RECALL_MAX_TOKENS,
+    CONF_CONTEXT_RECALL_CLOSE_MATCH_TOLERANCE,
+    CONF_CONTEXT_RECALL_MAX_RESULTS,
+    CONF_CONTEXT_RECALL_MAX_TOKENS,
+    CONF_CONTEXT_RECALL_RERANK,
+    CONF_CONTEXT_RECALL_RERANK_MAX_CANDIDATE_TOKENS,
+    CONF_CONTEXT_RECALL_RERANK_MIN_SCORE,
+    CONF_CONTEXT_RECALL_SNAPSHOT_TTL_TIME,
+    CONF_CONTEXT_RECALL_SNAPSHOT_TTL_TURNS,
     CONF_CONTEXT_THRESHOLD,
     CONF_CONTEXT_TRUNCATE_STRATEGY,
+    CONF_EMBEDDING_CHUNK_SIZE,
+    CONF_EMBEDDING_HISTORY_RETENTION,
+    CONF_EMBEDDINGS,
+    CONF_EMBEDDINGS_MODEL,
     CONF_EXTRA_BODY,
     CONF_FOLLOW_REDIRECTS,
     CONF_FUNCTION_TOOLS,
@@ -89,6 +110,9 @@ from .const import (
     CONF_ORGANIZATION,
     CONF_PROMPT,
     CONF_REASONING_EFFORT,
+    CONF_RERANKER,
+    CONF_RERANKER_MODEL,
+    CONF_RERANKER_URL,
     CONF_SERVICE_TIER,
     CONF_SERVICE_TYPE,
     CONF_SHORTEN_TOOL_CALL_ID,
@@ -96,7 +120,10 @@ from .const import (
     CONF_SKIP_AUTHENTICATION,
     CONF_TEMPERATURE,
     CONF_TOP_P,
-    CONTEXT_TRUNCATE_STRATEGIES,
+    CONTEXT_PRESERVATION_METHOD_COMPACT,
+    CONTEXT_PRESERVATION_METHOD_EMBEDDINGS,
+    CONTEXT_PRESERVATION_METHOD_KEYWORD,
+    CONTEXT_PRESERVATION_METHODS,
     DEFAULT_ADVANCED_OPTIONS,
     DEFAULT_AI_TASK_NAME,
     DEFAULT_AI_TASK_OPTIONS,
@@ -104,9 +131,25 @@ from .const import (
     DEFAULT_CHAT_MODEL,
     DEFAULT_CONF_BASE_URL,
     DEFAULT_CONF_FUNCTION_TOOLS,
+    DEFAULT_CONTEXT_COMPACTION_INTRA_TURN,
+    DEFAULT_CONTEXT_COMPACTION_PROMPT,
+    DEFAULT_CONTEXT_COMPACTION_RECENT_TURNS,
+    DEFAULT_CONTEXT_COMPACTION_TARGET,
+    DEFAULT_CONTEXT_KEYWORD_RECALL_MAX_TOKENS,
+    DEFAULT_CONTEXT_PRESERVATION_METHODS,
+    DEFAULT_CONTEXT_RECALL_CLOSE_MATCH_TOLERANCE,
+    DEFAULT_CONTEXT_RECALL_MAX_RESULTS,
+    DEFAULT_CONTEXT_RECALL_MAX_TOKENS,
+    DEFAULT_CONTEXT_RECALL_RERANK,
+    DEFAULT_CONTEXT_RECALL_RERANK_MAX_CANDIDATE_TOKENS,
+    DEFAULT_CONTEXT_RECALL_RERANK_MIN_SCORE,
+    DEFAULT_CONTEXT_RECALL_SNAPSHOT_TTL_TIME,
+    DEFAULT_CONTEXT_RECALL_SNAPSHOT_TTL_TURNS,
     DEFAULT_CONTEXT_THRESHOLD,
-    DEFAULT_CONTEXT_TRUNCATE_STRATEGY,
     DEFAULT_CONVERSATION_NAME,
+    DEFAULT_EMBEDDING_CHUNK_SIZE,
+    DEFAULT_EMBEDDING_HISTORY_RETENTION,
+    DEFAULT_EMBEDDINGS_MODEL,
     DEFAULT_EXTRA_BODY,
     DEFAULT_FOLLOW_REDIRECTS,
     DEFAULT_MAX_FUNCTION_CALLS_PER_CONVERSATION,
@@ -130,12 +173,22 @@ from .const import (
     MCP_MEDIA_TYPES,
     MCP_OAUTH_ACTION_PROCEED,
     MCP_OAUTH_ACTION_RETURN,
+    MIN_CONTEXT_RECALL_MAX_TOKENS,
     REASONING_EFFORT_OPTIONS,
     SERVICE_TIER_OPTIONS,
     SERVICE_TYPE_AI_ENDPOINT,
     SERVICE_TYPE_MCP,
     SERVICE_TYPES,
 )
+from .context_management import (
+    EmbeddingMemoryStore,
+    RerankerAuthenticationError as _RerankerAuthenticationError,
+    RerankerClient,
+    RerankerConnectionError as _RerankerConnectionError,
+    normalize_embedding_history_retention,
+    normalize_recall_snapshot_ttl_turns,
+)
+from .context_management.methods import context_preservation_methods
 from .helpers import (
     async_check_openai_connection,
     get_authenticated_client,
@@ -191,6 +244,7 @@ from .mcp_oauth import (
     oauth_application_context_from_data,
     static_oauth_auth,
 )
+from .runtime import OpenAIServiceRuntime
 from .skills import SkillManager
 
 _LOGGER = logging.getLogger(__name__)
@@ -317,6 +371,26 @@ STEP_AI_ENDPOINT_DATA_SCHEMA = vol.Schema(
     }
 )
 
+STEP_EMBEDDINGS_ENDPOINT_DATA_SCHEMA = vol.Schema(
+    {
+        vol.Required(CONF_API_KEY): str,
+        vol.Optional(CONF_BASE_URL, default=DEFAULT_CONF_BASE_URL): str,
+        vol.Required(CONF_EMBEDDINGS_MODEL, default=DEFAULT_EMBEDDINGS_MODEL): str,
+        vol.Optional(CONF_CLEAR_EMBEDDING_HISTORY, default=False): BooleanSelector(),
+        vol.Optional(
+            CONF_CLEAR_INTRA_TURN_EMBEDDINGS, default=False
+        ): BooleanSelector(),
+    }
+)
+
+STEP_RERANKER_ENDPOINT_DATA_SCHEMA = vol.Schema(
+    {
+        vol.Required(CONF_API_KEY): str,
+        vol.Required(CONF_RERANKER_URL): str,
+        vol.Required(CONF_RERANKER_MODEL): str,
+    }
+)
+
 DEFAULT_CONF_FUNCTION_TOOLS_STR = yaml.dump(
     DEFAULT_CONF_FUNCTION_TOOLS, sort_keys=False
 )
@@ -332,8 +406,33 @@ DEFAULT_OPTIONS = types.MappingProxyType(
         CONF_TOP_P: DEFAULT_TOP_P,
         CONF_TEMPERATURE: DEFAULT_TEMPERATURE,
         CONF_FUNCTION_TOOLS: DEFAULT_CONF_FUNCTION_TOOLS_STR,
+        CONF_CONTEXT_COMPACTION_INTRA_TURN: DEFAULT_CONTEXT_COMPACTION_INTRA_TURN,
+        CONF_CONTEXT_COMPACTION_PROMPT: DEFAULT_CONTEXT_COMPACTION_PROMPT,
+        CONF_CONTEXT_COMPACTION_RECENT_TURNS: DEFAULT_CONTEXT_COMPACTION_RECENT_TURNS,
+        CONF_CONTEXT_COMPACTION_TARGET: DEFAULT_CONTEXT_COMPACTION_TARGET,
+        CONF_CONTEXT_KEYWORD_RECALL_MAX_TOKENS: (
+            DEFAULT_CONTEXT_KEYWORD_RECALL_MAX_TOKENS
+        ),
+        CONF_CONTEXT_RECALL_MAX_TOKENS: DEFAULT_CONTEXT_RECALL_MAX_TOKENS,
+        CONF_CONTEXT_RECALL_MAX_RESULTS: DEFAULT_CONTEXT_RECALL_MAX_RESULTS,
+        CONF_CONTEXT_RECALL_CLOSE_MATCH_TOLERANCE: (
+            DEFAULT_CONTEXT_RECALL_CLOSE_MATCH_TOLERANCE
+        ),
+        CONF_CONTEXT_RECALL_RERANK: DEFAULT_CONTEXT_RECALL_RERANK,
+        CONF_CONTEXT_RECALL_RERANK_MIN_SCORE: (DEFAULT_CONTEXT_RECALL_RERANK_MIN_SCORE),
+        CONF_CONTEXT_RECALL_RERANK_MAX_CANDIDATE_TOKENS: (
+            DEFAULT_CONTEXT_RECALL_RERANK_MAX_CANDIDATE_TOKENS
+        ),
+        CONF_CONTEXT_RECALL_SNAPSHOT_TTL_TURNS: (
+            DEFAULT_CONTEXT_RECALL_SNAPSHOT_TTL_TURNS
+        ),
+        CONF_CONTEXT_RECALL_SNAPSHOT_TTL_TIME: (
+            DEFAULT_CONTEXT_RECALL_SNAPSHOT_TTL_TIME
+        ),
+        CONF_EMBEDDING_CHUNK_SIZE: DEFAULT_EMBEDDING_CHUNK_SIZE,
         CONF_CONTEXT_THRESHOLD: DEFAULT_CONTEXT_THRESHOLD,
-        CONF_CONTEXT_TRUNCATE_STRATEGY: DEFAULT_CONTEXT_TRUNCATE_STRATEGY,
+        CONF_CONTEXT_TRUNCATE_STRATEGY: DEFAULT_CONTEXT_PRESERVATION_METHODS,
+        CONF_EMBEDDING_HISTORY_RETENTION: DEFAULT_EMBEDDING_HISTORY_RETENTION,
         CONF_SHORTEN_TOOL_CALL_ID: DEFAULT_SHORTEN_TOOL_CALL_ID,
         CONF_ADVANCED_OPTIONS: DEFAULT_ADVANCED_OPTIONS,
     }
@@ -351,6 +450,380 @@ def _mcp_server_options(hass: HomeAssistant) -> list[SelectOptionDict]:
         if get_service_type(entry) == SERVICE_TYPE_MCP
         and isinstance(entry.data.get(CONF_MCP_SERVER_ID), str)
     ]
+
+
+def _context_preservation_methods(entry: ConfigEntry) -> list[str]:
+    """Return optional context-preservation methods supported by an endpoint."""
+    methods = [
+        CONTEXT_PRESERVATION_METHOD_COMPACT,
+        CONTEXT_PRESERVATION_METHOD_KEYWORD,
+    ]
+    if isinstance(entry.data.get(CONF_EMBEDDINGS), Mapping):
+        methods.insert(1, CONTEXT_PRESERVATION_METHOD_EMBEDDINGS)
+    return methods
+
+
+def _selected_context_methods(value: Any) -> frozenset[str]:
+    """Normalize the multi-select value used by the agent flows."""
+    return context_preservation_methods(value)
+
+
+def _advanced_form_values(
+    options: Mapping[str, Any], user_input: Mapping[str, Any] | None
+) -> dict[str, Any]:
+    """Return advanced-form values with text-selector values normalized."""
+    values = {**options, **(user_input or {})}
+    snapshot_ttl_turns = values.get(
+        CONF_CONTEXT_RECALL_SNAPSHOT_TTL_TURNS,
+        DEFAULT_CONTEXT_RECALL_SNAPSHOT_TTL_TURNS,
+    )
+    values[CONF_CONTEXT_RECALL_SNAPSHOT_TTL_TURNS] = (
+        "" if snapshot_ttl_turns is None else str(snapshot_ttl_turns)
+    )
+    return values
+
+
+def _entry_has_reranker(entry: ConfigEntry) -> bool:
+    """Return whether an AI endpoint has a configured reranker."""
+    return isinstance(entry.data.get(CONF_RERANKER), Mapping)
+
+
+def _embedding_memory_store(
+    hass: HomeAssistant, entry: ConfigEntry
+) -> EmbeddingMemoryStore:
+    """Return the loaded memory store or a disk-only fallback."""
+    runtime = entry.runtime_data
+    if (
+        isinstance(runtime, OpenAIServiceRuntime)
+        and runtime.embedding_memory is not None
+    ):
+        return runtime.embedding_memory
+    return EmbeddingMemoryStore(hass, entry.entry_id)
+
+
+async def _async_embedding_memory_count_placeholders(
+    hass: HomeAssistant,
+    entry: ConfigEntry | None,
+    agent_id: str | None = None,
+) -> dict[str, str]:
+    """Return localized-form placeholders for archived-memory counts."""
+    if entry is None:
+        return {"stored_memory_count": "0", "temporary_memory_count": "0"}
+    counts = await _embedding_memory_store(hass, entry).async_counts(agent_id)
+    return {
+        "stored_memory_count": str(counts.persistent),
+        "temporary_memory_count": str(counts.temporary),
+    }
+
+
+async def _async_clear_agent_memories(
+    entry: ConfigEntry,
+    agent_id: str,
+    *,
+    persistent: bool,
+    temporary: bool,
+) -> None:
+    """Clear the requested memory categories for one agent."""
+    runtime = entry.runtime_data
+    if (
+        not isinstance(runtime, OpenAIServiceRuntime)
+        or runtime.embedding_memory is None
+    ):
+        return
+    if persistent:
+        await runtime.embedding_memory.async_clear_persistent(agent_id)
+    if temporary:
+        await runtime.embedding_memory.async_clear_temporary(agent_id)
+
+
+def _validate_retrieval_duration_input(
+    methods: Any,
+    user_input: dict[str, Any],
+    *,
+    field: str,
+    default: str,
+    error: str,
+) -> dict[str, str]:
+    """Normalize a positive retrieval duration or return its field error."""
+    if not _selected_context_methods(methods).intersection(
+        {
+            CONTEXT_PRESERVATION_METHOD_EMBEDDINGS,
+            CONTEXT_PRESERVATION_METHOD_KEYWORD,
+        }
+    ):
+        return {}
+    try:
+        user_input[field] = normalize_embedding_history_retention(
+            user_input.get(field, default)
+        )
+    except ValueError:
+        return {field: error}
+    return {}
+
+
+def _validate_embedding_history_retention_input(
+    methods: Any, user_input: dict[str, Any]
+) -> dict[str, str]:
+    """Normalize retrieval retention or return its field error."""
+    return _validate_retrieval_duration_input(
+        methods,
+        user_input,
+        field=CONF_EMBEDDING_HISTORY_RETENTION,
+        default=DEFAULT_EMBEDDING_HISTORY_RETENTION,
+        error="invalid_embedding_history_retention",
+    )
+
+
+def _validate_context_recall_snapshot_ttl_time_input(
+    methods: Any, user_input: dict[str, Any]
+) -> dict[str, str]:
+    """Normalize snapshot time expiry or return its field error."""
+    return _validate_retrieval_duration_input(
+        methods,
+        user_input,
+        field=CONF_CONTEXT_RECALL_SNAPSHOT_TTL_TIME,
+        default=DEFAULT_CONTEXT_RECALL_SNAPSHOT_TTL_TIME,
+        error="invalid_context_recall_snapshot_ttl_time",
+    )
+
+
+def _validate_context_recall_snapshot_ttl_turns_input(
+    methods: Any, user_input: dict[str, Any]
+) -> dict[str, str]:
+    """Normalize optional turn expiry or return its field error."""
+    if not _selected_context_methods(methods).intersection(
+        {
+            CONTEXT_PRESERVATION_METHOD_EMBEDDINGS,
+            CONTEXT_PRESERVATION_METHOD_KEYWORD,
+        }
+    ):
+        return {}
+    try:
+        user_input[CONF_CONTEXT_RECALL_SNAPSHOT_TTL_TURNS] = (
+            normalize_recall_snapshot_ttl_turns(
+                user_input.get(
+                    CONF_CONTEXT_RECALL_SNAPSHOT_TTL_TURNS,
+                    DEFAULT_CONTEXT_RECALL_SNAPSHOT_TTL_TURNS,
+                )
+            )
+        )
+    except ValueError:
+        return {
+            CONF_CONTEXT_RECALL_SNAPSHOT_TTL_TURNS: (
+                "invalid_context_recall_max_results"
+            )
+        }
+    return {}
+
+
+def _validate_context_recall_max_results_input(
+    methods: Any, user_input: dict[str, Any]
+) -> dict[str, str]:
+    """Validate and normalize an agent's context-recall result ceiling."""
+    if CONTEXT_PRESERVATION_METHOD_EMBEDDINGS not in _selected_context_methods(methods):
+        return {}
+
+    max_results = user_input.get(
+        CONF_CONTEXT_RECALL_MAX_RESULTS,
+        DEFAULT_CONTEXT_RECALL_MAX_RESULTS,
+    )
+    if (
+        isinstance(max_results, bool)
+        or not isinstance(max_results, int | float)
+        or int(max_results) != max_results
+        or max_results < 1
+    ):
+        return {CONF_CONTEXT_RECALL_MAX_RESULTS: ("invalid_context_recall_max_results")}
+    user_input[CONF_CONTEXT_RECALL_MAX_RESULTS] = int(max_results)
+    return {}
+
+
+def _validate_embedding_chunk_size_input(
+    methods: Any, user_input: dict[str, Any]
+) -> dict[str, str]:
+    """Validate and normalize an agent's embedding chunk size."""
+    if CONTEXT_PRESERVATION_METHOD_EMBEDDINGS not in _selected_context_methods(methods):
+        return {}
+    chunk_size = user_input.get(CONF_EMBEDDING_CHUNK_SIZE, DEFAULT_EMBEDDING_CHUNK_SIZE)
+    if (
+        not isinstance(chunk_size, int | float)
+        or isinstance(chunk_size, bool)
+        or int(chunk_size) != chunk_size
+        or int(chunk_size) < 1
+    ):
+        return {CONF_EMBEDDING_CHUNK_SIZE: "invalid_embedding_chunk_size"}
+    user_input[CONF_EMBEDDING_CHUNK_SIZE] = int(chunk_size)
+    return {}
+
+
+def _validate_context_keyword_recall_max_tokens_input(
+    methods: Any, user_input: dict[str, Any]
+) -> dict[str, str]:
+    """Validate and normalize the literal-recall page token budget."""
+    if CONTEXT_PRESERVATION_METHOD_KEYWORD not in _selected_context_methods(methods):
+        return {}
+    value = user_input.get(
+        CONF_CONTEXT_KEYWORD_RECALL_MAX_TOKENS,
+        DEFAULT_CONTEXT_KEYWORD_RECALL_MAX_TOKENS,
+    )
+    if (
+        isinstance(value, bool)
+        or not isinstance(value, int | float)
+        or int(value) != value
+        or value < MIN_CONTEXT_RECALL_MAX_TOKENS
+    ):
+        return {
+            CONF_CONTEXT_KEYWORD_RECALL_MAX_TOKENS: (
+                "invalid_context_keyword_recall_max_tokens"
+            )
+        }
+    user_input[CONF_CONTEXT_KEYWORD_RECALL_MAX_TOKENS] = int(value)
+    return {}
+
+
+def _validate_context_recall_close_match_tolerance_input(
+    methods: Any, user_input: dict[str, Any]
+) -> dict[str, str]:
+    """Validate and normalize an agent's close-match score tolerance."""
+    if CONTEXT_PRESERVATION_METHOD_EMBEDDINGS not in _selected_context_methods(methods):
+        return {}
+
+    value = str(
+        user_input.get(
+            CONF_CONTEXT_RECALL_CLOSE_MATCH_TOLERANCE,
+            DEFAULT_CONTEXT_RECALL_CLOSE_MATCH_TOLERANCE,
+        )
+    ).strip()
+    if not value:
+        user_input[CONF_CONTEXT_RECALL_CLOSE_MATCH_TOLERANCE] = ""
+        return {}
+    try:
+        tolerance = float(value)
+    except ValueError:
+        tolerance = math.nan
+    if not math.isfinite(tolerance) or tolerance <= 0:
+        return {
+            CONF_CONTEXT_RECALL_CLOSE_MATCH_TOLERANCE: (
+                "invalid_context_recall_close_match_tolerance"
+            )
+        }
+    user_input[CONF_CONTEXT_RECALL_CLOSE_MATCH_TOLERANCE] = str(tolerance)
+    return {}
+
+
+def _validate_context_recall_reranker_input(
+    methods: Any,
+    has_reranker: bool,
+    user_input: dict[str, Any],
+) -> dict[str, str]:
+    """Validate and normalize per-agent reranker settings."""
+    if (
+        CONTEXT_PRESERVATION_METHOD_EMBEDDINGS not in _selected_context_methods(methods)
+        or not has_reranker
+    ):
+        return {}
+
+    errors: dict[str, str] = {}
+
+    threshold = str(
+        user_input.get(
+            CONF_CONTEXT_RECALL_RERANK_MIN_SCORE,
+            DEFAULT_CONTEXT_RECALL_RERANK_MIN_SCORE,
+        )
+    ).strip()
+    if threshold:
+        try:
+            parsed_threshold = float(threshold)
+        except ValueError:
+            parsed_threshold = math.nan
+        if not math.isfinite(parsed_threshold):
+            errors[CONF_CONTEXT_RECALL_RERANK_MIN_SCORE] = (
+                "invalid_context_recall_rerank_min_score"
+            )
+        else:
+            user_input[CONF_CONTEXT_RECALL_RERANK_MIN_SCORE] = str(parsed_threshold)
+    else:
+        user_input[CONF_CONTEXT_RECALL_RERANK_MIN_SCORE] = ""
+
+    max_candidate_tokens = str(
+        user_input.get(
+            CONF_CONTEXT_RECALL_RERANK_MAX_CANDIDATE_TOKENS,
+            DEFAULT_CONTEXT_RECALL_RERANK_MAX_CANDIDATE_TOKENS,
+        )
+    ).strip()
+    if max_candidate_tokens:
+        try:
+            parsed_max_candidate_tokens = int(max_candidate_tokens)
+        except ValueError:
+            parsed_max_candidate_tokens = 0
+        if parsed_max_candidate_tokens < 1:
+            errors[CONF_CONTEXT_RECALL_RERANK_MAX_CANDIDATE_TOKENS] = (
+                "invalid_context_recall_rerank_max_candidate_tokens"
+            )
+        else:
+            user_input[CONF_CONTEXT_RECALL_RERANK_MAX_CANDIDATE_TOKENS] = str(
+                parsed_max_candidate_tokens
+            )
+    else:
+        user_input[CONF_CONTEXT_RECALL_RERANK_MAX_CANDIDATE_TOKENS] = ""
+
+    return errors
+
+
+def _add_context_recall_reranker_schema(schema: dict[Any, Any]) -> None:
+    """Add per-agent reranker controls to an advanced-options schema."""
+    schema[
+        vol.Optional(
+            CONF_CONTEXT_RECALL_RERANK,
+            default=DEFAULT_CONTEXT_RECALL_RERANK,
+        )
+    ] = BooleanSelector()
+    schema[
+        vol.Optional(
+            CONF_CONTEXT_RECALL_RERANK_MIN_SCORE,
+            default=DEFAULT_CONTEXT_RECALL_RERANK_MIN_SCORE,
+        )
+    ] = TextSelector()
+    schema[
+        vol.Optional(
+            CONF_CONTEXT_RECALL_RERANK_MAX_CANDIDATE_TOKENS,
+            default=DEFAULT_CONTEXT_RECALL_RERANK_MAX_CANDIDATE_TOKENS,
+        )
+    ] = TextSelector()
+
+
+def _validate_context_compaction_target_input(
+    methods: Any,
+    options: Mapping[str, Any],
+    user_input: dict[str, Any],
+) -> dict[str, str]:
+    """Validate the compacted prompt target against the request token budget."""
+    if CONTEXT_PRESERVATION_METHOD_COMPACT not in _selected_context_methods(methods):
+        return {}
+
+    value = user_input.get(CONF_CONTEXT_COMPACTION_TARGET)
+    if value is None or isinstance(value, bool):
+        return {CONF_CONTEXT_COMPACTION_TARGET: "invalid_context_compaction_target"}
+    try:
+        numeric_value = float(value)
+    except TypeError, ValueError:
+        numeric_value = 0
+
+    if not math.isfinite(numeric_value) or not numeric_value.is_integer():
+        return {CONF_CONTEXT_COMPACTION_TARGET: "invalid_context_compaction_target"}
+    target = int(numeric_value)
+    if target <= 0:
+        return {CONF_CONTEXT_COMPACTION_TARGET: "invalid_context_compaction_target"}
+
+    threshold = int(options.get(CONF_CONTEXT_THRESHOLD, DEFAULT_CONTEXT_THRESHOLD))
+    max_tokens = int(options.get(CONF_MAX_TOKENS, DEFAULT_MAX_TOKENS))
+    if target + max_tokens > threshold:
+        return {
+            CONF_CONTEXT_COMPACTION_TARGET: ("context_compaction_target_exceeds_budget")
+        }
+
+    user_input[CONF_CONTEXT_COMPACTION_TARGET] = target
+    return {}
 
 
 async def validate_input(hass: HomeAssistant, data: dict[str, Any]) -> None:
@@ -388,6 +861,57 @@ async def validate_input(hass: HomeAssistant, data: dict[str, Any]) -> None:
         await async_check_openai_connection(hass, client)
 
 
+async def validate_embeddings_input(hass: HomeAssistant, data: dict[str, Any]) -> None:
+    """Validate an embeddings endpoint with a real embedding request."""
+    model = data[CONF_EMBEDDINGS_MODEL].strip()
+    if not model:
+        raise HomeAssistantError("An embedding model is required.")
+    data[CONF_EMBEDDINGS_MODEL] = model
+    base_url = data.get(CONF_BASE_URL)
+    if base_url == DEFAULT_CONF_BASE_URL:
+        base_url = None
+        data.pop(CONF_BASE_URL)
+
+    client = await get_authenticated_client(
+        hass=hass,
+        api_key=data[CONF_API_KEY],
+        base_url=base_url,
+        api_version=None,
+        organization=None,
+        api_provider=None,
+        skip_authentication=True,
+    )
+    response = await client.embeddings.create(
+        model=model,
+        input="EOAIC2 embedding connection test",
+    )
+    if not response.data or not response.data[0].embedding:
+        raise HomeAssistantError("The embeddings endpoint returned no vector.")
+
+
+async def validate_reranker_input(hass: HomeAssistant, data: dict[str, Any]) -> None:
+    """Validate a reranker endpoint with a real reranking request."""
+    endpoint_url = data[CONF_RERANKER_URL].strip()
+    model = data[CONF_RERANKER_MODEL].strip()
+    try:
+        client = RerankerClient(
+            async_get_clientsession(hass),
+            endpoint_url=endpoint_url,
+            api_key=data[CONF_API_KEY],
+            model=model,
+        )
+    except ValueError as err:
+        raise HomeAssistantError(str(err)) from err
+
+    data[CONF_RERANKER_URL] = endpoint_url
+    data[CONF_RERANKER_MODEL] = model
+    await client.async_rerank(
+        "EOAIC2 reranker connection test",
+        ["Unrelated content", "EOAIC2 reranker connection test"],
+        max_results=2,
+    )
+
+
 class ExtendedOpenAIConversationConfigFlow(AbstractOAuth2FlowHandler, domain=DOMAIN):
     """Handle a config flow for OpenAI Conversation."""
 
@@ -417,6 +941,16 @@ class ExtendedOpenAIConversationConfigFlow(AbstractOAuth2FlowHandler, domain=DOM
         self._ai_endpoint_data: dict[str, Any] | None = None
         self._ai_connection_status: bool | None = None
         self._ai_error_reason: str | None = None
+        self._embeddings_endpoint_data: dict[str, Any] | None = None
+        self._embeddings_endpoint_draft: dict[str, Any] | None = None
+        self._embeddings_connection_status: bool | None = None
+        self._embeddings_error_reason: str | None = None
+        self._reranker_endpoint_data: dict[str, Any] | None = None
+        self._reranker_endpoint_draft: dict[str, Any] | None = None
+        self._reranker_connection_status: bool | None = None
+        self._reranker_error_reason: str | None = None
+        self._clear_embedding_history_requested = False
+        self._clear_intra_turn_embeddings_requested = False
         self._reconfigure_entry: ConfigEntry | None = None
 
     async def async_step_user(
@@ -453,6 +987,10 @@ class ExtendedOpenAIConversationConfigFlow(AbstractOAuth2FlowHandler, domain=DOM
                     options.append("mcp_filter_tools")
         else:
             options.append("ai_endpoint")
+            if self._ai_endpoint_data is not None:
+                options.append("embeddings_endpoint")
+            if self._embeddings_endpoint_data is not None:
+                options.append("reranker_endpoint")
 
         service_configuration = self._service_configuration()
 
@@ -475,6 +1013,10 @@ class ExtendedOpenAIConversationConfigFlow(AbstractOAuth2FlowHandler, domain=DOM
             connection_status=connection_status,
             oauth_status=oauth_status,
             filters_status=filters_status,
+            embeddings_status=(
+                self._embeddings_connection_status if not is_mcp else None
+            ),
+            reranker_status=(self._reranker_connection_status if not is_mcp else None),
         )
 
         return self.async_show_menu(
@@ -490,6 +1032,8 @@ class ExtendedOpenAIConversationConfigFlow(AbstractOAuth2FlowHandler, domain=DOM
         connection_status: bool | None,
         oauth_status: bool | None,
         filters_status: bool | None,
+        embeddings_status: bool | None = None,
+        reranker_status: bool | None = None,
     ) -> str:
         """Build only the localized status rows relevant to this service."""
         translations = await async_get_translations(
@@ -512,6 +1056,10 @@ class ExtendedOpenAIConversationConfigFlow(AbstractOAuth2FlowHandler, domain=DOM
             lines.append(status_line("oauth", oauth_status))
         if filters_status is not None:
             lines.append(status_line("filters", filters_status))
+        if embeddings_status is not None:
+            lines.append(status_line("embeddings", embeddings_status))
+        if reranker_status is not None:
+            lines.append(status_line("reranker", reranker_status))
         error_reason = self._mcp_error_reason if is_mcp else self._ai_error_reason
         if error_reason is not None:
             error_key = f"component.{DOMAIN}.config.error.{error_reason}"
@@ -520,6 +1068,30 @@ class ExtendedOpenAIConversationConfigFlow(AbstractOAuth2FlowHandler, domain=DOM
                 f"component.{DOMAIN}.config.step.service_menu_error.description"
             )
             error_template = translations.get(translation_key, "**{error}**")
+            lines.append(error_template.format(error=error))
+        if not is_mcp and self._reranker_error_reason is not None:
+            error_key = f"component.{DOMAIN}.config.error.{self._reranker_error_reason}"
+            error = translations.get(error_key, self._reranker_error_reason)
+            translation_key = (
+                f"component.{DOMAIN}.config.step."
+                "service_menu_reranker_error.description"
+            )
+            error_template = translations.get(
+                translation_key, "**Reranker error: {error}**"
+            )
+            lines.append(error_template.format(error=error))
+        if not is_mcp and self._embeddings_error_reason is not None:
+            error_key = (
+                f"component.{DOMAIN}.config.error.{self._embeddings_error_reason}"
+            )
+            error = translations.get(error_key, self._embeddings_error_reason)
+            translation_key = (
+                f"component.{DOMAIN}.config.step."
+                "service_menu_embeddings_error.description"
+            )
+            error_template = translations.get(
+                translation_key, "**Embeddings error: {error}**"
+            )
             lines.append(error_template.format(error=error))
 
         return "\n\n".join(lines)
@@ -560,6 +1132,97 @@ class ExtendedOpenAIConversationConfigFlow(AbstractOAuth2FlowHandler, domain=DOM
             step_id="ai_endpoint",
             data_schema=schema,
             errors=errors,
+        )
+
+    async def async_step_embeddings_endpoint(
+        self, user_input: dict[str, Any] | None = None
+    ) -> ConfigFlowResult:
+        """Configure and validate the optional embeddings endpoint."""
+        if user_input is not None:
+            submitted_data = dict(user_input)
+            clear_history = bool(
+                submitted_data.pop(CONF_CLEAR_EMBEDDING_HISTORY, False)
+            )
+            clear_temporary = bool(
+                submitted_data.pop(CONF_CLEAR_INTRA_TURN_EMBEDDINGS, False)
+            )
+            self._embeddings_endpoint_draft = dict(submitted_data)
+            error_reason: str | None = None
+            try:
+                await validate_embeddings_input(self.hass, submitted_data)
+            except AuthenticationError:
+                error_reason = "invalid_auth"
+            except APIConnectionError, APIStatusError:
+                error_reason = "cannot_connect"
+            except HomeAssistantError:
+                error_reason = "invalid_embeddings"
+            except Exception:  # pylint: disable=broad-except
+                _LOGGER.exception("Unexpected exception validating embeddings")
+                error_reason = "unknown"
+
+            self._embeddings_connection_status = error_reason is None
+            self._embeddings_error_reason = error_reason
+            if error_reason is None:
+                self._embeddings_endpoint_data = dict(submitted_data)
+                self._embeddings_endpoint_draft = None
+                self._clear_embedding_history_requested = clear_history
+                self._clear_intra_turn_embeddings_requested = clear_temporary
+            return await self.async_step_service_menu()
+
+        suggested_values = dict(
+            self._embeddings_endpoint_draft or self._embeddings_endpoint_data or {}
+        )
+        suggested_values[CONF_CLEAR_EMBEDDING_HISTORY] = False
+        suggested_values[CONF_CLEAR_INTRA_TURN_EMBEDDINGS] = False
+        schema = self.add_suggested_values_to_schema(
+            STEP_EMBEDDINGS_ENDPOINT_DATA_SCHEMA, suggested_values
+        )
+        counts = await _async_embedding_memory_count_placeholders(
+            self.hass, self._reconfigure_entry
+        )
+        return self.async_show_form(
+            step_id="embeddings_endpoint",
+            data_schema=schema,
+            description_placeholders=counts,
+        )
+
+    async def async_step_reranker_endpoint(
+        self, user_input: dict[str, Any] | None = None
+    ) -> ConfigFlowResult:
+        """Configure and validate the optional reranker endpoint."""
+        if self._embeddings_endpoint_data is None:
+            return await self.async_step_service_menu()
+
+        if user_input is not None:
+            submitted_data = dict(user_input)
+            self._reranker_endpoint_draft = dict(submitted_data)
+            error_reason: str | None = None
+            try:
+                await validate_reranker_input(self.hass, submitted_data)
+            except _RerankerAuthenticationError:
+                error_reason = "invalid_auth"
+            except _RerankerConnectionError:
+                error_reason = "cannot_connect"
+            except HomeAssistantError:
+                error_reason = "invalid_reranker"
+            except Exception:  # pylint: disable=broad-except
+                _LOGGER.exception("Unexpected exception validating reranker")
+                error_reason = "unknown"
+
+            self._reranker_connection_status = error_reason is None
+            self._reranker_error_reason = error_reason
+            if error_reason is None:
+                self._reranker_endpoint_data = dict(submitted_data)
+                self._reranker_endpoint_draft = None
+            return await self.async_step_service_menu()
+
+        schema = self.add_suggested_values_to_schema(
+            STEP_RERANKER_ENDPOINT_DATA_SCHEMA,
+            self._reranker_endpoint_draft or self._reranker_endpoint_data or {},
+        )
+        return self.async_show_form(
+            step_id="reranker_endpoint",
+            data_schema=schema,
         )
 
     async def async_step_mcp(
@@ -784,7 +1447,7 @@ class ExtendedOpenAIConversationConfigFlow(AbstractOAuth2FlowHandler, domain=DOM
                         client_name=(
                             self._mcp_config.name
                             if self._mcp_config is not None
-                            else "Extended OpenAI Conversation 2"
+                            else "Extended OpenAI Conversation"
                         ),
                     )
                 )
@@ -830,7 +1493,7 @@ class ExtendedOpenAIConversationConfigFlow(AbstractOAuth2FlowHandler, domain=DOM
         default_name = (
             self._mcp_config.name
             if self._mcp_config is not None
-            else "Extended OpenAI Conversation 2"
+            else "Extended OpenAI Conversation"
         )
         schema = vol.Schema(
             {
@@ -871,7 +1534,7 @@ class ExtendedOpenAIConversationConfigFlow(AbstractOAuth2FlowHandler, domain=DOM
                     or (
                         self._mcp_config.name
                         if self._mcp_config is not None
-                        else "Extended OpenAI Conversation 2"
+                        else "Extended OpenAI Conversation"
                     ),
                 ),
                 auth_domain=auth_domain,
@@ -1377,6 +2040,20 @@ class ExtendedOpenAIConversationConfigFlow(AbstractOAuth2FlowHandler, domain=DOM
 
         title = str(data.get(CONF_NAME, DEFAULT_NAME))
         if self._reconfigure_entry is not None:
+            if self._selected_service_type == SERVICE_TYPE_AI_ENDPOINT:
+                if (
+                    self._clear_embedding_history_requested
+                    or self._clear_intra_turn_embeddings_requested
+                ):
+                    memory_store = _embedding_memory_store(
+                        self.hass, self._reconfigure_entry
+                    )
+                    if self._clear_embedding_history_requested:
+                        await memory_store.async_clear_persistent()
+                    if self._clear_intra_turn_embeddings_requested:
+                        await memory_store.async_clear_temporary()
+                self._clear_embedding_history_requested = False
+                self._clear_intra_turn_embeddings_requested = False
             return self.async_update_reload_and_abort(
                 self._reconfigure_entry, title=title, data=data
             )
@@ -1468,7 +2145,14 @@ class ExtendedOpenAIConversationConfigFlow(AbstractOAuth2FlowHandler, domain=DOM
                 self._mcp_oauth_status = True if self._mcp_oauth_authenticated else None
                 self._mcp_oauth_from_entry = self._mcp_oauth_authenticated
         else:
-            self._ai_endpoint_data = {**entry.data, CONF_NAME: entry.title}
+            ai_endpoint_data = {**entry.data, CONF_NAME: entry.title}
+            embeddings_data = ai_endpoint_data.pop(CONF_EMBEDDINGS, None)
+            reranker_data = ai_endpoint_data.pop(CONF_RERANKER, None)
+            self._ai_endpoint_data = ai_endpoint_data
+            if isinstance(embeddings_data, Mapping):
+                self._embeddings_endpoint_data = dict(embeddings_data)
+            if isinstance(reranker_data, Mapping):
+                self._reranker_endpoint_data = dict(reranker_data)
             try:
                 await validate_input(self.hass, dict(self._ai_endpoint_data))
             except AuthenticationError:
@@ -1483,6 +2167,46 @@ class ExtendedOpenAIConversationConfigFlow(AbstractOAuth2FlowHandler, domain=DOM
             else:
                 self._ai_connection_status = True
                 self._ai_error_reason = None
+            if self._embeddings_endpoint_data is not None:
+                try:
+                    await validate_embeddings_input(
+                        self.hass, dict(self._embeddings_endpoint_data)
+                    )
+                except AuthenticationError:
+                    self._embeddings_connection_status = False
+                    self._embeddings_error_reason = "invalid_auth"
+                except APIConnectionError, APIStatusError:
+                    self._embeddings_connection_status = False
+                    self._embeddings_error_reason = "cannot_connect"
+                except HomeAssistantError:
+                    self._embeddings_connection_status = False
+                    self._embeddings_error_reason = "invalid_embeddings"
+                except Exception:  # pylint: disable=broad-except
+                    self._embeddings_connection_status = False
+                    self._embeddings_error_reason = "unknown"
+                else:
+                    self._embeddings_connection_status = True
+                    self._embeddings_error_reason = None
+            if self._reranker_endpoint_data is not None:
+                try:
+                    await validate_reranker_input(
+                        self.hass, dict(self._reranker_endpoint_data)
+                    )
+                except _RerankerAuthenticationError:
+                    self._reranker_connection_status = False
+                    self._reranker_error_reason = "invalid_auth"
+                except _RerankerConnectionError:
+                    self._reranker_connection_status = False
+                    self._reranker_error_reason = "cannot_connect"
+                except HomeAssistantError:
+                    self._reranker_connection_status = False
+                    self._reranker_error_reason = "invalid_reranker"
+                except Exception:  # pylint: disable=broad-except
+                    self._reranker_connection_status = False
+                    self._reranker_error_reason = "unknown"
+                else:
+                    self._reranker_connection_status = True
+                    self._reranker_error_reason = None
         if (
             self._selected_service_type == SERVICE_TYPE_MCP
             and self._mcp_config is not None
@@ -1501,7 +2225,14 @@ class ExtendedOpenAIConversationConfigFlow(AbstractOAuth2FlowHandler, domain=DOM
     def _service_configuration(self) -> dict[str, Any] | None:
         """Return the current valid service mapping without remote calls."""
         if self._selected_service_type == SERVICE_TYPE_AI_ENDPOINT:
-            return self._ai_endpoint_data
+            if self._ai_endpoint_data is None:
+                return None
+            data = dict(self._ai_endpoint_data)
+            if self._embeddings_endpoint_data is not None:
+                data[CONF_EMBEDDINGS] = dict(self._embeddings_endpoint_data)
+            if self._reranker_endpoint_data is not None:
+                data[CONF_RERANKER] = dict(self._reranker_endpoint_data)
+            return data
         service_config = self._mcp_service_config
         if service_config is None:
             return None
@@ -1606,6 +2337,9 @@ class ExtendedOpenAISubentryFlowHandler(ConfigSubentryFlow):
     options: dict[str, Any]
     _temp_data: dict[str, Any] | None = None
     _available_skills: list[dict[str, Any]] | None = None
+    _agent_id: str | None = None
+    _clear_embedding_history_requested = False
+    _clear_intra_turn_embeddings_requested = False
 
     @property
     def _is_new(self) -> bool:
@@ -1616,6 +2350,9 @@ class ExtendedOpenAISubentryFlowHandler(ConfigSubentryFlow):
         self, user_input: dict[str, Any] | None = None
     ) -> SubentryFlowResult:
         """Add a subentry."""
+        self._clear_intra_turn_embeddings_requested = False
+        self._clear_embedding_history_requested = False
+        self._agent_id = None
         self.options = dict(DEFAULT_OPTIONS)
         return await self.async_step_init()
 
@@ -1623,7 +2360,11 @@ class ExtendedOpenAISubentryFlowHandler(ConfigSubentryFlow):
         self, user_input: dict[str, Any] | None = None
     ) -> SubentryFlowResult:
         """Handle reconfiguration of a subentry."""
-        self.options = dict(self._get_reconfigure_subentry().data)
+        self._clear_intra_turn_embeddings_requested = False
+        self._clear_embedding_history_requested = False
+        subentry = self._get_reconfigure_subentry()
+        self._agent_id = subentry.subentry_id
+        self.options = dict(subentry.data)
         return await self.async_step_init()
 
     async def async_step_init(
@@ -1664,6 +2405,7 @@ class ExtendedOpenAISubentryFlowHandler(ConfigSubentryFlow):
             self.options,
             self._available_skills,
             _mcp_server_options(self.hass),
+            _context_preservation_methods(self._get_entry()),
         )
 
         if self._is_new:
@@ -1675,7 +2417,18 @@ class ExtendedOpenAISubentryFlowHandler(ConfigSubentryFlow):
         return self.async_show_form(
             step_id="init",
             data_schema=self.add_suggested_values_to_schema(
-                vol.Schema(schema), self.options
+                vol.Schema(schema),
+                {
+                    **self.options,
+                    CONF_CONTEXT_TRUNCATE_STRATEGY: list(
+                        _selected_context_methods(
+                            self.options.get(
+                                CONF_CONTEXT_TRUNCATE_STRATEGY,
+                                DEFAULT_CONTEXT_PRESERVATION_METHODS,
+                            )
+                        )
+                    ),
+                },
             ),
         )
 
@@ -1683,22 +2436,79 @@ class ExtendedOpenAISubentryFlowHandler(ConfigSubentryFlow):
         self, user_input: dict[str, Any] | None = None
     ) -> SubentryFlowResult:
         """Handle advanced options step."""
+        errors: dict[str, str] = {}
         if user_input is not None:
-            # Merge advanced options with temp data
-            final_data = {**(self._temp_data or {}), **user_input}
+            self._clear_embedding_history_requested = bool(
+                user_input.pop(CONF_CLEAR_EMBEDDING_HISTORY, False)
+            )
+            self._clear_intra_turn_embeddings_requested = bool(
+                user_input.pop(CONF_CLEAR_INTRA_TURN_EMBEDDINGS, False)
+            )
+            methods = (self._temp_data or {}).get(
+                CONF_CONTEXT_TRUNCATE_STRATEGY,
+                DEFAULT_CONTEXT_PRESERVATION_METHODS,
+            )
+            errors = _validate_embedding_history_retention_input(methods, user_input)
+            errors.update(
+                _validate_context_recall_snapshot_ttl_time_input(methods, user_input)
+            )
+            errors.update(
+                _validate_context_recall_snapshot_ttl_turns_input(methods, user_input)
+            )
+            errors.update(
+                _validate_context_recall_max_results_input(methods, user_input)
+            )
+            errors.update(_validate_embedding_chunk_size_input(methods, user_input))
+            errors.update(
+                _validate_context_keyword_recall_max_tokens_input(methods, user_input)
+            )
+            errors.update(
+                _validate_context_recall_close_match_tolerance_input(
+                    methods, user_input
+                )
+            )
+            errors.update(
+                _validate_context_recall_reranker_input(
+                    methods,
+                    _entry_has_reranker(self._get_entry()),
+                    user_input,
+                )
+            )
+            errors.update(
+                _validate_context_compaction_target_input(
+                    methods, self._temp_data or {}, user_input
+                )
+            )
 
-            if self._is_new:
-                title = final_data.get(CONF_NAME, DEFAULT_NAME)
-                final_data.pop(CONF_NAME, None)
-                return self.async_create_entry(
-                    title=title,
+            if not errors:
+                # Merge advanced options with temp data
+                final_data = {**(self._temp_data or {}), **user_input}
+
+                if self._is_new:
+                    title = final_data.get(CONF_NAME, DEFAULT_NAME)
+                    final_data.pop(CONF_NAME, None)
+                    return self.async_create_entry(
+                        title=title,
+                        data=final_data,
+                    )
+                reconfigure_subentry = self._get_reconfigure_subentry()
+                if (
+                    self._clear_embedding_history_requested
+                    or self._clear_intra_turn_embeddings_requested
+                ):
+                    await _async_clear_agent_memories(
+                        self._get_entry(),
+                        reconfigure_subentry.subentry_id,
+                        persistent=self._clear_embedding_history_requested,
+                        temporary=self._clear_intra_turn_embeddings_requested,
+                    )
+                    self._clear_embedding_history_requested = False
+                    self._clear_intra_turn_embeddings_requested = False
+                return self.async_update_and_abort(
+                    self._get_entry(),
+                    reconfigure_subentry,
                     data=final_data,
                 )
-            return self.async_update_and_abort(
-                self._get_entry(),
-                self._get_reconfigure_subentry(),
-                data=final_data,
-            )
 
         # Build schema for advanced options based on selected model
         chat_model = (self._temp_data or {}).get(CONF_CHAT_MODEL, DEFAULT_CHAT_MODEL)
@@ -1760,7 +2570,7 @@ class ExtendedOpenAISubentryFlowHandler(ConfigSubentryFlow):
                 )
             )
 
-        # Add extra_body — passthrough for OpenAI-compatible backends
+        # Add extra_body - passthrough for OpenAI-compatible backends
         # (ollama, llama.cpp, vLLM, LM Studio). Accepts a Jinja-templatable
         # JSON string; empty disables.
         schema[
@@ -1778,11 +2588,153 @@ class ExtendedOpenAISubentryFlowHandler(ConfigSubentryFlow):
             )
         ] = BooleanSelector()
 
+        methods = _selected_context_methods(
+            (self._temp_data or {}).get(
+                CONF_CONTEXT_TRUNCATE_STRATEGY, DEFAULT_CONTEXT_PRESERVATION_METHODS
+            )
+        )
+        if methods:
+            schema[
+                vol.Optional(
+                    CONF_CONTEXT_COMPACTION_INTRA_TURN,
+                    default=DEFAULT_CONTEXT_COMPACTION_INTRA_TURN,
+                )
+            ] = BooleanSelector()
+
+        if CONTEXT_PRESERVATION_METHOD_COMPACT in methods:
+            schema[
+                vol.Optional(
+                    CONF_CONTEXT_COMPACTION_TARGET,
+                    default=DEFAULT_CONTEXT_COMPACTION_TARGET,
+                )
+            ] = NumberSelector(
+                NumberSelectorConfig(min=1, step=1, unit_of_measurement="tokens")
+            )
+            schema[
+                vol.Optional(
+                    CONF_CONTEXT_COMPACTION_RECENT_TURNS,
+                    default=DEFAULT_CONTEXT_COMPACTION_RECENT_TURNS,
+                )
+            ] = NumberSelector(NumberSelectorConfig(min=0, step=1))
+            schema[
+                vol.Optional(
+                    CONF_CONTEXT_COMPACTION_PROMPT,
+                    default=DEFAULT_CONTEXT_COMPACTION_PROMPT,
+                )
+            ] = TextSelector(TextSelectorConfig(multiline=True))
+
+        if not self._is_new and (
+            isinstance(self._get_entry().data.get(CONF_EMBEDDINGS), Mapping)
+            or methods.intersection(
+                {
+                    CONTEXT_PRESERVATION_METHOD_EMBEDDINGS,
+                    CONTEXT_PRESERVATION_METHOD_KEYWORD,
+                }
+            )
+        ):
+            schema[
+                vol.Optional(
+                    CONF_CLEAR_EMBEDDING_HISTORY,
+                    default=False,
+                )
+            ] = BooleanSelector()
+            schema[
+                vol.Optional(
+                    CONF_CLEAR_INTRA_TURN_EMBEDDINGS,
+                    default=False,
+                )
+            ] = BooleanSelector()
+
+        if methods.intersection(
+            {
+                CONTEXT_PRESERVATION_METHOD_EMBEDDINGS,
+                CONTEXT_PRESERVATION_METHOD_KEYWORD,
+            }
+        ):
+            schema[
+                vol.Optional(
+                    CONF_CONTEXT_RECALL_SNAPSHOT_TTL_TURNS,
+                    default=str(DEFAULT_CONTEXT_RECALL_SNAPSHOT_TTL_TURNS),
+                )
+            ] = TextSelector()
+            schema[
+                vol.Optional(
+                    CONF_CONTEXT_RECALL_SNAPSHOT_TTL_TIME,
+                    default=DEFAULT_CONTEXT_RECALL_SNAPSHOT_TTL_TIME,
+                )
+            ] = TextSelector()
+            schema[
+                vol.Optional(
+                    CONF_EMBEDDING_HISTORY_RETENTION,
+                    default=DEFAULT_EMBEDDING_HISTORY_RETENTION,
+                )
+            ] = TextSelector()
+
+        if CONTEXT_PRESERVATION_METHOD_KEYWORD in methods:
+            schema[
+                vol.Optional(
+                    CONF_CONTEXT_KEYWORD_RECALL_MAX_TOKENS,
+                    default=DEFAULT_CONTEXT_KEYWORD_RECALL_MAX_TOKENS,
+                )
+            ] = NumberSelector(
+                NumberSelectorConfig(
+                    min=MIN_CONTEXT_RECALL_MAX_TOKENS,
+                    step=1,
+                    unit_of_measurement="tokens",
+                )
+            )
+
+        if CONTEXT_PRESERVATION_METHOD_EMBEDDINGS in methods:
+            schema[
+                vol.Optional(
+                    CONF_EMBEDDING_CHUNK_SIZE,
+                    default=DEFAULT_EMBEDDING_CHUNK_SIZE,
+                )
+            ] = NumberSelector(
+                NumberSelectorConfig(
+                    min=1,
+                    step=1,
+                )
+            )
+            schema[
+                vol.Optional(
+                    CONF_CONTEXT_RECALL_MAX_TOKENS,
+                    default=DEFAULT_CONTEXT_RECALL_MAX_TOKENS,
+                )
+            ] = NumberSelector(
+                NumberSelectorConfig(
+                    min=MIN_CONTEXT_RECALL_MAX_TOKENS,
+                    step=1,
+                )
+            )
+            schema[
+                vol.Optional(
+                    CONF_CONTEXT_RECALL_MAX_RESULTS,
+                    default=DEFAULT_CONTEXT_RECALL_MAX_RESULTS,
+                )
+            ] = NumberSelector(NumberSelectorConfig(min=1, step=1))
+            schema[
+                vol.Optional(
+                    CONF_CONTEXT_RECALL_CLOSE_MATCH_TOLERANCE,
+                    default=DEFAULT_CONTEXT_RECALL_CLOSE_MATCH_TOLERANCE,
+                )
+            ] = TextSelector()
+            if _entry_has_reranker(self._get_entry()):
+                _add_context_recall_reranker_schema(schema)
+
+        counts = await _async_embedding_memory_count_placeholders(
+            self.hass,
+            self._get_entry() if self._agent_id is not None else None,
+            self._agent_id,
+        )
         return self.async_show_form(
             step_id="advanced",
             data_schema=self.add_suggested_values_to_schema(
-                vol.Schema(schema), self.options
+                vol.Schema(schema),
+                _advanced_form_values(self.options, user_input),
             ),
+            errors=errors,
+            description_placeholders=counts,
         )
 
     async def _async_get_skills(self) -> list[dict[str, Any]]:
@@ -1801,6 +2753,7 @@ class ExtendedOpenAISubentryFlowHandler(ConfigSubentryFlow):
         options: dict[str, Any],
         skills: list[dict[str, Any]] | None = None,
         mcp_servers: list[SelectOptionDict] | None = None,
+        context_methods: list[str] | None = None,
     ) -> dict:
         """Return a schema for OpenAI completion options."""
         # If creating a new subentry and no skills in options, default to all loaded skills
@@ -1874,14 +2827,13 @@ class ExtendedOpenAISubentryFlowHandler(ConfigSubentryFlow):
             ): int,
             vol.Optional(
                 CONF_CONTEXT_TRUNCATE_STRATEGY,
-                default=DEFAULT_CONTEXT_TRUNCATE_STRATEGY,
+                default=DEFAULT_CONTEXT_PRESERVATION_METHODS,
             ): SelectSelector(
                 SelectSelectorConfig(
-                    options=[
-                        SelectOptionDict(value=strategy["key"], label=strategy["label"])
-                        for strategy in CONTEXT_TRUNCATE_STRATEGIES
-                    ],
+                    options=context_methods or list(CONTEXT_PRESERVATION_METHODS),
                     mode=SelectSelectorMode.DROPDOWN,
+                    multiple=True,
+                    translation_key="context_truncate_strategy",
                 )
             ),
             vol.Optional(
@@ -1906,6 +2858,9 @@ class ExtendedOpenAIAITaskSubentryFlowHandler(ConfigSubentryFlow):
 
     options: dict[str, Any]
     _temp_data: dict[str, Any] | None = None
+    _agent_id: str | None = None
+    _clear_embedding_history_requested = False
+    _clear_intra_turn_embeddings_requested = False
 
     @property
     def _is_new(self) -> bool:
@@ -1916,6 +2871,9 @@ class ExtendedOpenAIAITaskSubentryFlowHandler(ConfigSubentryFlow):
         self, user_input: dict[str, Any] | None = None
     ) -> SubentryFlowResult:
         """Add a subentry."""
+        self._clear_intra_turn_embeddings_requested = False
+        self._clear_embedding_history_requested = False
+        self._agent_id = None
         self.options = dict(DEFAULT_AI_TASK_OPTIONS)
         return await self.async_step_init()
 
@@ -1923,7 +2881,11 @@ class ExtendedOpenAIAITaskSubentryFlowHandler(ConfigSubentryFlow):
         self, user_input: dict[str, Any] | None = None
     ) -> SubentryFlowResult:
         """Handle reconfiguration of a subentry."""
-        self.options = dict(self._get_reconfigure_subentry().data)
+        self._clear_intra_turn_embeddings_requested = False
+        self._clear_embedding_history_requested = False
+        subentry = self._get_reconfigure_subentry()
+        self._agent_id = subentry.subentry_id
+        self.options = dict(subentry.data)
         return await self.async_step_init()
 
     async def async_step_init(
@@ -2008,6 +2970,26 @@ class ExtendedOpenAIAITaskSubentryFlowHandler(ConfigSubentryFlow):
                     )
                 ),
                 vol.Optional(
+                    CONF_CONTEXT_THRESHOLD,
+                    default=self.options.get(
+                        CONF_CONTEXT_THRESHOLD, DEFAULT_CONTEXT_THRESHOLD
+                    ),
+                ): int,
+                vol.Optional(
+                    CONF_CONTEXT_TRUNCATE_STRATEGY,
+                    default=self.options.get(
+                        CONF_CONTEXT_TRUNCATE_STRATEGY,
+                        DEFAULT_CONTEXT_PRESERVATION_METHODS,
+                    ),
+                ): SelectSelector(
+                    SelectSelectorConfig(
+                        options=_context_preservation_methods(self._get_entry()),
+                        mode=SelectSelectorMode.DROPDOWN,
+                        multiple=True,
+                        translation_key="context_truncate_strategy",
+                    )
+                ),
+                vol.Optional(
                     CONF_ADVANCED_OPTIONS,
                     default=DEFAULT_ADVANCED_OPTIONS,
                 ): BooleanSelector(),
@@ -2017,7 +2999,18 @@ class ExtendedOpenAIAITaskSubentryFlowHandler(ConfigSubentryFlow):
         return self.async_show_form(
             step_id="init",
             data_schema=self.add_suggested_values_to_schema(
-                vol.Schema(schema), self.options
+                vol.Schema(schema),
+                {
+                    **self.options,
+                    CONF_CONTEXT_TRUNCATE_STRATEGY: list(
+                        _selected_context_methods(
+                            self.options.get(
+                                CONF_CONTEXT_TRUNCATE_STRATEGY,
+                                DEFAULT_CONTEXT_PRESERVATION_METHODS,
+                            )
+                        )
+                    ),
+                },
             ),
         )
 
@@ -2025,22 +3018,79 @@ class ExtendedOpenAIAITaskSubentryFlowHandler(ConfigSubentryFlow):
         self, user_input: dict[str, Any] | None = None
     ) -> SubentryFlowResult:
         """Handle advanced options step."""
+        errors: dict[str, str] = {}
         if user_input is not None:
-            # Merge advanced options with temp data
-            final_data = {**(self._temp_data or {}), **user_input}
+            self._clear_embedding_history_requested = bool(
+                user_input.pop(CONF_CLEAR_EMBEDDING_HISTORY, False)
+            )
+            self._clear_intra_turn_embeddings_requested = bool(
+                user_input.pop(CONF_CLEAR_INTRA_TURN_EMBEDDINGS, False)
+            )
+            methods = (self._temp_data or {}).get(
+                CONF_CONTEXT_TRUNCATE_STRATEGY,
+                DEFAULT_CONTEXT_PRESERVATION_METHODS,
+            )
+            errors = _validate_embedding_history_retention_input(methods, user_input)
+            errors.update(
+                _validate_context_recall_snapshot_ttl_time_input(methods, user_input)
+            )
+            errors.update(
+                _validate_context_recall_snapshot_ttl_turns_input(methods, user_input)
+            )
+            errors.update(
+                _validate_context_recall_max_results_input(methods, user_input)
+            )
+            errors.update(_validate_embedding_chunk_size_input(methods, user_input))
+            errors.update(
+                _validate_context_keyword_recall_max_tokens_input(methods, user_input)
+            )
+            errors.update(
+                _validate_context_recall_close_match_tolerance_input(
+                    methods, user_input
+                )
+            )
+            errors.update(
+                _validate_context_recall_reranker_input(
+                    methods,
+                    _entry_has_reranker(self._get_entry()),
+                    user_input,
+                )
+            )
+            errors.update(
+                _validate_context_compaction_target_input(
+                    methods, self._temp_data or {}, user_input
+                )
+            )
 
-            if self._is_new:
-                title = final_data.get(CONF_NAME, DEFAULT_AI_TASK_NAME)
-                final_data.pop(CONF_NAME, None)
-                return self.async_create_entry(
-                    title=title,
+            if not errors:
+                # Merge advanced options with temp data
+                final_data = {**(self._temp_data or {}), **user_input}
+
+                if self._is_new:
+                    title = final_data.get(CONF_NAME, DEFAULT_AI_TASK_NAME)
+                    final_data.pop(CONF_NAME, None)
+                    return self.async_create_entry(
+                        title=title,
+                        data=final_data,
+                    )
+                reconfigure_subentry = self._get_reconfigure_subentry()
+                if (
+                    self._clear_embedding_history_requested
+                    or self._clear_intra_turn_embeddings_requested
+                ):
+                    await _async_clear_agent_memories(
+                        self._get_entry(),
+                        reconfigure_subentry.subentry_id,
+                        persistent=self._clear_embedding_history_requested,
+                        temporary=self._clear_intra_turn_embeddings_requested,
+                    )
+                    self._clear_embedding_history_requested = False
+                    self._clear_intra_turn_embeddings_requested = False
+                return self.async_update_and_abort(
+                    self._get_entry(),
+                    reconfigure_subentry,
                     data=final_data,
                 )
-            return self.async_update_and_abort(
-                self._get_entry(),
-                self._get_reconfigure_subentry(),
-                data=final_data,
-            )
 
         # Build schema for advanced options based on selected model
         chat_model = (self._temp_data or {}).get(CONF_CHAT_MODEL, DEFAULT_CHAT_MODEL)
@@ -2102,7 +3152,7 @@ class ExtendedOpenAIAITaskSubentryFlowHandler(ConfigSubentryFlow):
                 )
             )
 
-        # Add extra_body — passthrough for OpenAI-compatible backends
+        # Add extra_body - passthrough for OpenAI-compatible backends
         # (ollama, llama.cpp, vLLM, LM Studio). Accepts a Jinja-templatable
         # JSON string; empty disables.
         schema[
@@ -2120,9 +3170,151 @@ class ExtendedOpenAIAITaskSubentryFlowHandler(ConfigSubentryFlow):
             )
         ] = BooleanSelector()
 
+        methods = _selected_context_methods(
+            (self._temp_data or {}).get(
+                CONF_CONTEXT_TRUNCATE_STRATEGY, DEFAULT_CONTEXT_PRESERVATION_METHODS
+            )
+        )
+        if methods:
+            schema[
+                vol.Optional(
+                    CONF_CONTEXT_COMPACTION_INTRA_TURN,
+                    default=DEFAULT_CONTEXT_COMPACTION_INTRA_TURN,
+                )
+            ] = BooleanSelector()
+
+        if CONTEXT_PRESERVATION_METHOD_COMPACT in methods:
+            schema[
+                vol.Optional(
+                    CONF_CONTEXT_COMPACTION_TARGET,
+                    default=DEFAULT_CONTEXT_COMPACTION_TARGET,
+                )
+            ] = NumberSelector(
+                NumberSelectorConfig(min=1, step=1, unit_of_measurement="tokens")
+            )
+            schema[
+                vol.Optional(
+                    CONF_CONTEXT_COMPACTION_RECENT_TURNS,
+                    default=DEFAULT_CONTEXT_COMPACTION_RECENT_TURNS,
+                )
+            ] = NumberSelector(NumberSelectorConfig(min=0, step=1))
+            schema[
+                vol.Optional(
+                    CONF_CONTEXT_COMPACTION_PROMPT,
+                    default=DEFAULT_CONTEXT_COMPACTION_PROMPT,
+                )
+            ] = TextSelector(TextSelectorConfig(multiline=True))
+
+        if not self._is_new and (
+            isinstance(self._get_entry().data.get(CONF_EMBEDDINGS), Mapping)
+            or methods.intersection(
+                {
+                    CONTEXT_PRESERVATION_METHOD_EMBEDDINGS,
+                    CONTEXT_PRESERVATION_METHOD_KEYWORD,
+                }
+            )
+        ):
+            schema[
+                vol.Optional(
+                    CONF_CLEAR_EMBEDDING_HISTORY,
+                    default=False,
+                )
+            ] = BooleanSelector()
+            schema[
+                vol.Optional(
+                    CONF_CLEAR_INTRA_TURN_EMBEDDINGS,
+                    default=False,
+                )
+            ] = BooleanSelector()
+
+        if methods.intersection(
+            {
+                CONTEXT_PRESERVATION_METHOD_EMBEDDINGS,
+                CONTEXT_PRESERVATION_METHOD_KEYWORD,
+            }
+        ):
+            schema[
+                vol.Optional(
+                    CONF_CONTEXT_RECALL_SNAPSHOT_TTL_TURNS,
+                    default=str(DEFAULT_CONTEXT_RECALL_SNAPSHOT_TTL_TURNS),
+                )
+            ] = TextSelector()
+            schema[
+                vol.Optional(
+                    CONF_CONTEXT_RECALL_SNAPSHOT_TTL_TIME,
+                    default=DEFAULT_CONTEXT_RECALL_SNAPSHOT_TTL_TIME,
+                )
+            ] = TextSelector()
+            schema[
+                vol.Optional(
+                    CONF_EMBEDDING_HISTORY_RETENTION,
+                    default=DEFAULT_EMBEDDING_HISTORY_RETENTION,
+                )
+            ] = TextSelector()
+
+        if CONTEXT_PRESERVATION_METHOD_KEYWORD in methods:
+            schema[
+                vol.Optional(
+                    CONF_CONTEXT_KEYWORD_RECALL_MAX_TOKENS,
+                    default=DEFAULT_CONTEXT_KEYWORD_RECALL_MAX_TOKENS,
+                )
+            ] = NumberSelector(
+                NumberSelectorConfig(
+                    min=MIN_CONTEXT_RECALL_MAX_TOKENS,
+                    step=1,
+                    unit_of_measurement="tokens",
+                )
+            )
+
+        if CONTEXT_PRESERVATION_METHOD_EMBEDDINGS in methods:
+            schema[
+                vol.Optional(
+                    CONF_EMBEDDING_CHUNK_SIZE,
+                    default=DEFAULT_EMBEDDING_CHUNK_SIZE,
+                )
+            ] = NumberSelector(
+                NumberSelectorConfig(
+                    min=1,
+                    step=1,
+                )
+            )
+            schema[
+                vol.Optional(
+                    CONF_CONTEXT_RECALL_MAX_TOKENS,
+                    default=DEFAULT_CONTEXT_RECALL_MAX_TOKENS,
+                )
+            ] = NumberSelector(
+                NumberSelectorConfig(
+                    min=MIN_CONTEXT_RECALL_MAX_TOKENS,
+                    step=1,
+                )
+            )
+            schema[
+                vol.Optional(
+                    CONF_CONTEXT_RECALL_MAX_RESULTS,
+                    default=DEFAULT_CONTEXT_RECALL_MAX_RESULTS,
+                )
+            ] = NumberSelector(NumberSelectorConfig(min=1, step=1))
+            schema[
+                vol.Optional(
+                    CONF_CONTEXT_RECALL_CLOSE_MATCH_TOLERANCE,
+                    default=DEFAULT_CONTEXT_RECALL_CLOSE_MATCH_TOLERANCE,
+                )
+            ] = TextSelector()
+            if _entry_has_reranker(self._get_entry()):
+                _add_context_recall_reranker_schema(schema)
+
+        counts = await _async_embedding_memory_count_placeholders(
+            self.hass,
+            self._get_entry() if self._agent_id is not None else None,
+            self._agent_id,
+        )
         return self.async_show_form(
             step_id="advanced",
             data_schema=self.add_suggested_values_to_schema(
-                vol.Schema(schema), self.options
+                vol.Schema(schema),
+                _advanced_form_values(self.options, user_input),
             ),
+            errors=errors,
+            description_placeholders=counts,
         )

@@ -4,7 +4,7 @@ import base64
 import json
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, MagicMock, patch
+from unittest.mock import AsyncMock, MagicMock, PropertyMock, patch
 
 from openai.types.chat import (
     ChatCompletionContentPartImageParam,
@@ -12,6 +12,40 @@ from openai.types.chat import (
 )
 import probatio as vol
 
+from custom_components.extended_openai_conversation.const import (
+    CONF_CONTEXT_COMPACTION_INTRA_TURN,
+    CONF_CONTEXT_COMPACTION_PROMPT,
+    CONF_CONTEXT_COMPACTION_RECENT_TURNS,
+    CONF_CONTEXT_COMPACTION_TARGET,
+    CONF_CONTEXT_RECALL_CLOSE_MATCH_TOLERANCE,
+    CONF_CONTEXT_RECALL_MAX_RESULTS,
+    CONF_CONTEXT_RECALL_RERANK,
+    CONF_CONTEXT_RECALL_RERANK_MAX_CANDIDATE_TOKENS,
+    CONF_CONTEXT_RECALL_RERANK_MIN_SCORE,
+    CONF_CONTEXT_THRESHOLD,
+    CONF_CONTEXT_TRUNCATE_STRATEGY,
+    CONF_EMBEDDING_CHUNK_SIZE,
+    CONF_EMBEDDINGS,
+    CONF_EMBEDDINGS_MODEL,
+    CONF_MAX_TOKENS,
+    CONTEXT_PRESERVATION_METHOD_EMBEDDINGS,
+    CONTEXT_PRESERVATION_METHOD_KEYWORD,
+    CONTEXT_TRUNCATE_STRATEGY_RETRIEVE,
+    CONTEXT_TRUNCATE_STRATEGY_RETRIEVE_COMPACT,
+)
+from custom_components.extended_openai_conversation.context_management import (
+    EMBEDDING_MEMORY_SOURCE_INTRA_TURN,
+    EmbeddingMemoryMatch,
+    EmbeddingMemoryRecord,
+    EmbeddingMemoryScope,
+    RerankerResult,
+)
+from custom_components.extended_openai_conversation.context_management.active_context import (
+    _bound_active_recalled_context,
+)
+from custom_components.extended_openai_conversation.context_management.recall_result import (
+    build_paginated_recall_result,
+)
 from custom_components.extended_openai_conversation.entity import (
     ExtendedOpenAIBaseLLMEntity,
     MCPAgentContext,
@@ -24,6 +58,8 @@ from custom_components.extended_openai_conversation.entity import (
     _place_mcp_agent_context,
     _place_mcp_context,
     _render_extra_body,
+    _RequestTokenUsage,
+    _tool_result_data,
     encode_attachments,
 )
 from custom_components.extended_openai_conversation.mcp_client import (
@@ -31,6 +67,7 @@ from custom_components.extended_openai_conversation.mcp_client import (
     MCPServiceConfig,
     MCPTool,
 )
+from custom_components.extended_openai_conversation.runtime import OpenAIServiceRuntime
 from homeassistant.components import conversation
 from homeassistant.helpers import llm
 
@@ -480,9 +517,7 @@ def test_extract_mcp_media_content_builds_native_image_part():
 def test_extract_mcp_media_content_preserves_invalid_image_payload():
     """Invalid MCP image data remains available with a model-facing error."""
     result = {
-        "content": [
-            {"type": "image", "mimeType": "image/png", "data": "not base64!"}
-        ]
+        "content": [{"type": "image", "mimeType": "image/png", "data": "not base64!"}]
     }
 
     serialized, media_parts = _extract_mcp_media_content(result)
@@ -538,11 +573,7 @@ def test_extract_mcp_media_content_preserves_disabled_image_payload():
 def test_extract_mcp_media_content_builds_native_audio_part():
     """Standard MCP AudioContent becomes a native model audio input."""
     encoded = base64.b64encode(b"fake-audio-bytes").decode()
-    result = {
-        "content": [
-            {"type": "audio", "mimeType": "audio/mpeg", "data": encoded}
-        ]
-    }
+    result = {"content": [{"type": "audio", "mimeType": "audio/mpeg", "data": encoded}]}
 
     serialized, media_parts = _extract_mcp_media_content(result)
 
@@ -565,9 +596,7 @@ def test_extract_mcp_media_content_builds_native_audio_part():
 def test_extract_mcp_media_content_preserves_unsupported_audio_payload():
     """Unsupported MCP audio remains available with a model-facing error."""
     result = {
-        "content": [
-            {"type": "audio", "mimeType": "audio/ogg", "data": "ZmFrZQ=="}
-        ]
+        "content": [{"type": "audio", "mimeType": "audio/ogg", "data": "ZmFrZQ=="}]
     }
 
     serialized, media_parts = _extract_mcp_media_content(result)
@@ -626,9 +655,7 @@ def test_convert_content_to_param_places_media_after_all_tool_results():
         ],
     }
 
-    messages = _convert_content_to_param(
-        [first, second], tool_media_parts=media_parts
-    )
+    messages = _convert_content_to_param([first, second], tool_media_parts=media_parts)
 
     assert [message["role"] for message in messages] == ["tool", "tool", "user"]
     assert messages[2]["content"] == [
@@ -944,6 +971,122 @@ def test_tool_result_content_round_trips_to_tool_message():
     assert json.loads(messages[0]["content"]) == {"result": "sunny"}
 
 
+def test_active_recalled_context_keeps_latest_page_and_releases_older_pages():
+    """Recall pages cannot cumulatively exceed the configured active budget."""
+
+    def recall_result(tool_call_id: str, page: int) -> conversation.ToolResultContent:
+        return _make_tool_result_content(
+            agent_id="conversation.test",
+            tool_call_id=tool_call_id,
+            tool_name="browse_recalled_context",
+            data={
+                "result": {
+                    "memories": [{"excerpt": str(page) * 120}],
+                    "snapshot_id": "snapshot-1",
+                    "current_page": page,
+                    "total_pages": 4,
+                }
+            },
+        )
+
+    contents: list[conversation.Content] = [
+        recall_result("older", 1),
+        conversation.UserContent(content="Recall the relevant detail"),
+        recall_result("current-first", 2),
+        recall_result("current-latest", 3),
+    ]
+    automatic = {
+        "memories": [{"excerpt": "automatic" * 20}],
+        "snapshot_id": "automatic-snapshot",
+        "current_page": 1,
+        "total_pages": 2,
+    }
+
+    bounded_automatic, overrides = _bound_active_recalled_context(
+        contents, automatic, 50
+    )
+
+    assert 3 not in overrides
+    assert set(overrides) == {0, 2}
+    assert overrides[2]["result"] == {
+        "recalled_context_released": True,
+        "snapshot_id": "snapshot-1",
+        "current_page": 2,
+        "total_pages": 4,
+        "message": (
+            "This page was released from active context. Use "
+            "browse_recalled_context to retrieve it again."
+        ),
+    }
+    assert bounded_automatic == {
+        "recalled_context_released": True,
+        "snapshot_id": "automatic-snapshot",
+        "current_page": 1,
+        "total_pages": 2,
+        "message": (
+            "This page was released from active context. Use "
+            "browse_recalled_context to retrieve it again."
+        ),
+    }
+
+    messages = _convert_content_to_param(
+        contents,
+        tool_result_overrides=overrides,
+    )
+    assert (
+        json.loads(messages[2]["content"])["result"]["recalled_context_released"]
+        is True
+    )
+    assert "memories" in json.loads(messages[3]["content"])["result"]
+
+
+def test_active_recalled_context_drops_unpageable_automatic_recall():
+    """Automatic recall without a snapshot is omitted when no budget remains."""
+    current = _make_tool_result_content(
+        agent_id="conversation.test",
+        tool_call_id="current",
+        tool_name="context_recall",
+        data={"result": {"memories": [{"excerpt": "x" * 120}]}},
+    )
+
+    bounded_automatic, overrides = _bound_active_recalled_context(
+        [conversation.UserContent(content="Question"), current],
+        {"memories": [{"excerpt": "y" * 120}]},
+        50,
+    )
+
+    assert bounded_automatic is None
+    assert overrides == {}
+
+
+def test_released_automatic_recall_keeps_its_snapshot_pointer():
+    """A paginated automatic recall remains recoverable after release."""
+    messages = [
+        {"role": "system", "content": "System prompt"},
+        {"role": "user", "content": "Current question"},
+    ]
+    released = {
+        "recalled_context_released": True,
+        "snapshot_id": "snapshot-1",
+        "current_page": 1,
+        "total_pages": 3,
+    }
+
+    ExtendedOpenAIBaseLLMEntity._place_embedding_recall(
+        messages,
+        released,
+        "Relevant earlier context:",
+    )
+
+    assert [message["role"] for message in messages] == [
+        "system",
+        "user",
+        "user",
+    ]
+    assert "snapshot-1" in messages[1]["content"]
+    assert messages[2]["content"] == "Current question"
+
+
 def test_format_structured_output_converts_probatio_schema():
     """AI Task structures (probatio schemas since HA 2026.9) convert to JSON schema."""
     schema = vol.Schema(
@@ -963,3 +1106,1411 @@ def test_format_structured_output_converts_probatio_schema():
     # _adjust_schema makes every property required, optional ones nullable
     assert result["properties"]["count"]["type"] == ["integer", "null"]
     assert sorted(result["required"]) == ["count", "name"]
+
+
+def _entity_for_compaction(
+    strategy: str = "compact",
+) -> ExtendedOpenAIBaseLLMEntity:
+    """Return an entity configured for history compaction tests."""
+    entity = ExtendedOpenAIBaseLLMEntity.__new__(ExtendedOpenAIBaseLLMEntity)
+    entity.entry = MagicMock()
+    entity.entry.data = {}
+    entity.subentry = MagicMock()
+    entity.subentry.data = {
+        CONF_CONTEXT_THRESHOLD: 1000,
+        CONF_CONTEXT_TRUNCATE_STRATEGY: strategy,
+        CONF_CONTEXT_COMPACTION_TARGET: 600,
+        CONF_CONTEXT_COMPACTION_RECENT_TURNS: 1,
+        CONF_MAX_TOKENS: 500,
+    }
+    entity._unsupported_params = {}
+    return entity
+
+
+def _compaction_chat_log() -> MagicMock:
+    """Return a chat log containing one old and one current turn."""
+    chat_log = MagicMock()
+    chat_log.content = [
+        conversation.SystemContent(content="System prompt"),
+        conversation.UserContent(content="My preferred temperature is 20 C"),
+        conversation.AssistantContent(
+            agent_id="conversation.test",
+            content="I will remember that preference.",
+        ),
+        conversation.UserContent(content="What temperature do I prefer?"),
+        conversation.AssistantContent(
+            agent_id="conversation.test",
+            content="You prefer 20 C.",
+        ),
+    ]
+    return chat_log
+
+
+def _intra_turn_chat_log() -> MagicMock:
+    """Return one active turn containing three completed tool exchanges."""
+    chat_log = MagicMock()
+    chat_log.conversation_id = "conversation-1"
+    chat_log.content = [
+        conversation.SystemContent(content="System prompt"),
+        conversation.UserContent(content="Research this topic"),
+    ]
+    for index in range(1, 4):
+        tool_call_id = f"call-{index}"
+        chat_log.content.extend(
+            [
+                conversation.AssistantContent(
+                    agent_id="conversation.test",
+                    tool_calls=[
+                        llm.ToolInput(
+                            id=tool_call_id,
+                            tool_name="lookup",
+                            tool_args={"page": index},
+                        )
+                    ],
+                ),
+                _make_tool_result_content(
+                    "conversation.test",
+                    tool_call_id,
+                    "lookup",
+                    {"result": f"Tool result {index}"},
+                ),
+            ]
+        )
+    return chat_log
+
+
+async def test_embedding_recall_searches_the_current_agent_conversation():
+    """Automatic recall embeds the latest user input in the saved scope."""
+    entity = _entity_for_compaction(CONTEXT_TRUNCATE_STRATEGY_RETRIEVE)
+    entity.entry.entry_id = "endpoint-1"
+    entity.entry.data = {CONF_EMBEDDINGS: {CONF_EMBEDDINGS_MODEL: "embedding-model"}}
+    entity.subentry.subentry_id = "agent-1"
+    chat_log = _compaction_chat_log()
+    chat_log.conversation_id = "conversation-1"
+    embedding_client = MagicMock()
+    embedding_client.embeddings.create = AsyncMock(
+        return_value=SimpleNamespace(
+            data=[SimpleNamespace(index=0, embedding=[1.0, 0.0])]
+        )
+    )
+    record = EmbeddingMemoryRecord(
+        record_id="record-1",
+        created_at="2026-01-01T00:00:00+00:00",
+        expires_at="2027-01-01T00:00:00+00:00",
+        model="embedding-model",
+        embedding=[1.0, 0.0],
+        searchable_text="Earlier preference",
+        messages=[{"role": "user", "content": "I prefer 20 C"}],
+    )
+    match = EmbeddingMemoryMatch(record=record, score=1.0)
+    memory_store = MagicMock()
+    memory_store.async_has_memories = AsyncMock(return_value=True)
+    memory_store.async_search = AsyncMock(return_value=[match])
+
+    with patch.object(
+        ExtendedOpenAIBaseLLMEntity,
+        "_embedding_runtime",
+        new_callable=PropertyMock,
+        return_value=(embedding_client, memory_store),
+    ):
+        matches, close_matches = await entity._async_recall_embedding_memories(chat_log)
+
+    assert matches == [match]
+    assert close_matches == []
+    scope = EmbeddingMemoryScope(
+        entry_id="endpoint-1",
+        agent_id="agent-1",
+        conversation_id="conversation-1",
+    )
+    memory_store.async_has_memories.assert_awaited_once_with(scope, "embedding-model")
+    request = embedding_client.embeddings.create.await_args.kwargs
+    assert request["model"] == "embedding-model"
+    assert "What temperature do I prefer?" in request["input"][0]
+    memory_store.async_search.assert_awaited_once_with(
+        scope,
+        [1.0, 0.0],
+        3,
+        "embedding-model",
+        excluded_turn_id=chat_log.content[-2].created.isoformat(),
+    )
+
+
+async def test_embedding_recall_splits_oversized_query_and_merges_matches():
+    """Automatic recall searches every accepted query chunk without duplicates."""
+    entity = _entity_for_compaction(CONTEXT_TRUNCATE_STRATEGY_RETRIEVE)
+    entity.entry.entry_id = "endpoint-1"
+    entity.entry.data = {
+        CONF_EMBEDDINGS: {
+            CONF_EMBEDDINGS_MODEL: "embedding-model",
+        }
+    }
+    entity.subentry.data[CONF_EMBEDDING_CHUNK_SIZE] = 4000
+    entity.subentry.subentry_id = "agent-1"
+    chat_log = _compaction_chat_log()
+    chat_log.conversation_id = "conversation-1"
+    embedding_client = MagicMock()
+    embedding_client.embeddings.create = AsyncMock(
+        side_effect=[
+            RuntimeError("request (29314 tokens) exceeds the available context size"),
+            SimpleNamespace(data=[SimpleNamespace(index=0, embedding=[1.0, 0.0])]),
+            SimpleNamespace(data=[SimpleNamespace(index=0, embedding=[0.0, 1.0])]),
+        ]
+    )
+    record = EmbeddingMemoryRecord(
+        record_id="record-1",
+        created_at="2026-01-01T00:00:00+00:00",
+        expires_at="2027-01-01T00:00:00+00:00",
+        model="embedding-model",
+        embedding=[1.0, 0.0],
+        searchable_text="Earlier preference",
+        messages=[{"role": "user", "content": "I prefer 20 C"}],
+    )
+    memory_store = MagicMock()
+    memory_store.async_has_memories = AsyncMock(return_value=True)
+    memory_store.async_search = AsyncMock(
+        side_effect=[
+            [EmbeddingMemoryMatch(record, 0.6, "first match")],
+            [EmbeddingMemoryMatch(record, 0.9, "better match")],
+        ]
+    )
+
+    with patch.object(
+        ExtendedOpenAIBaseLLMEntity,
+        "_embedding_runtime",
+        new_callable=PropertyMock,
+        return_value=(embedding_client, memory_store),
+    ):
+        matches, close_matches = await entity._async_recall_embedding_memories(chat_log)
+
+    assert embedding_client.embeddings.create.await_count == 3
+    assert memory_store.async_search.await_count == 2
+    assert matches == [EmbeddingMemoryMatch(record, 0.9, "better match")]
+    assert close_matches == []
+
+    recall_result = build_paginated_recall_result(
+        matches, 4000, include_relevance=False
+    )
+    recall_message = entity._embedding_recall_message(
+        recall_result, "Relevant earlier context:"
+    )
+    assert recall_message["role"] == "user"
+    assert recall_message["content"].startswith("Relevant earlier context:\n")
+    assert "I prefer 20 C" in recall_message["content"]
+
+    request_messages = [
+        {"role": "system", "content": "System prompt"},
+        {"role": "user", "content": "Current question"},
+    ]
+    entity._place_embedding_recall(
+        request_messages, recall_result, "Relevant earlier context:"
+    )
+    assert [message["role"] for message in request_messages] == [
+        "system",
+        "user",
+        "user",
+    ]
+    assert "I prefer 20 C" in request_messages[1]["content"]
+    assert request_messages[2]["content"] == "Current question"
+
+
+async def test_embedding_recall_reranks_agent_candidate_pool():
+    """Automatic recall reranks the configured pool before injecting results."""
+    entity = _entity_for_compaction(CONTEXT_TRUNCATE_STRATEGY_RETRIEVE)
+    entity.entry.entry_id = "endpoint-1"
+    entity.entry.data = {CONF_EMBEDDINGS: {CONF_EMBEDDINGS_MODEL: "embedding-model"}}
+    entity.subentry.subentry_id = "agent-1"
+    entity.subentry.data.update(
+        {
+            CONF_CONTEXT_RECALL_MAX_RESULTS: 4,
+            CONF_CONTEXT_RECALL_RERANK: True,
+            CONF_CONTEXT_RECALL_RERANK_MIN_SCORE: "0.4",
+            CONF_CONTEXT_RECALL_RERANK_MAX_CANDIDATE_TOKENS: "100",
+        }
+    )
+    chat_log = _compaction_chat_log()
+    chat_log.conversation_id = "conversation-1"
+    embedding_client = MagicMock()
+    embedding_client.embeddings.create = AsyncMock(
+        return_value=SimpleNamespace(
+            data=[SimpleNamespace(index=0, embedding=[1.0, 0.0])]
+        )
+    )
+    matches = [
+        EmbeddingMemoryMatch(
+            record=EmbeddingMemoryRecord(
+                record_id=f"record-{index}",
+                created_at=f"2026-01-0{index + 1}T00:00:00+00:00",
+                expires_at="2027-01-01T00:00:00+00:00",
+                model="embedding-model",
+                embedding=[1.0, 0.0],
+                searchable_text=f"memory {index}",
+                messages=[{"role": "user", "content": f"memory {index}"}],
+            ),
+            score=1.0 - index / 10,
+        )
+        for index in range(4)
+    ]
+    memory_store = MagicMock()
+    memory_store.async_has_memories = AsyncMock(return_value=True)
+    memory_store.async_search = AsyncMock(return_value=matches)
+    reranker_client = MagicMock()
+    reranker_client.async_rerank = AsyncMock(
+        return_value=[RerankerResult(index=3, score=0.99, document="memory 3")]
+    )
+    entity.entry.runtime_data = OpenAIServiceRuntime(
+        client=MagicMock(),
+        embedding_client=embedding_client,
+        embedding_memory=memory_store,
+        reranker_client=reranker_client,
+    )
+
+    reranked, close_matches = await entity._async_recall_embedding_memories(chat_log)
+
+    assert [match.record.record_id for match in reranked] == ["record-3"]
+    assert reranked[0].score == 0.99
+    assert close_matches == []
+    memory_store.async_search.assert_awaited_once_with(
+        EmbeddingMemoryScope(
+            entry_id="endpoint-1",
+            agent_id="agent-1",
+            conversation_id="conversation-1",
+        ),
+        [1.0, 0.0],
+        4,
+        "embedding-model",
+        excluded_turn_id=chat_log.content[-2].created.isoformat(),
+    )
+    query = embedding_client.embeddings.create.await_args.kwargs["input"][0]
+    reranker_client.async_rerank.assert_awaited_once_with(
+        query,
+        [
+            (
+                f"Recorded at: 2026-01-0{index + 1}T00:00:00+00:00\n"
+                f"Conversation content:\nmemory {index}"
+            )
+            for index in range(4)
+        ],
+        max_results=3,
+        min_score=0.4,
+        max_candidate_tokens=100,
+    )
+
+
+async def test_embedding_recall_reranker_failure_uses_embedding_order():
+    """Automatic recall retains embedding results when reranking fails."""
+    entity = _entity_for_compaction(CONTEXT_TRUNCATE_STRATEGY_RETRIEVE)
+    entity.entry.entry_id = "endpoint-1"
+    entity.entry.data = {CONF_EMBEDDINGS: {CONF_EMBEDDINGS_MODEL: "embedding-model"}}
+    entity.subentry.subentry_id = "agent-1"
+    entity.subentry.data.update(
+        {
+            CONF_CONTEXT_RECALL_MAX_RESULTS: 4,
+            CONF_CONTEXT_RECALL_RERANK: True,
+        }
+    )
+    chat_log = _compaction_chat_log()
+    chat_log.conversation_id = "conversation-1"
+    embedding_client = MagicMock()
+    embedding_client.embeddings.create = AsyncMock(
+        return_value=SimpleNamespace(
+            data=[SimpleNamespace(index=0, embedding=[1.0, 0.0])]
+        )
+    )
+    matches = [
+        EmbeddingMemoryMatch(
+            record=EmbeddingMemoryRecord(
+                record_id=f"record-{index}",
+                created_at=f"2026-01-0{index + 1}T00:00:00+00:00",
+                expires_at="2027-01-01T00:00:00+00:00",
+                model="embedding-model",
+                embedding=[1.0, 0.0],
+                searchable_text=f"memory {index}",
+                messages=[{"role": "user", "content": f"memory {index}"}],
+            ),
+            score=1.0 - index / 10,
+        )
+        for index in range(4)
+    ]
+    memory_store = MagicMock()
+    memory_store.async_has_memories = AsyncMock(return_value=True)
+    memory_store.async_search = AsyncMock(return_value=matches)
+    reranker_client = MagicMock()
+    reranker_client.async_rerank = AsyncMock(
+        side_effect=RuntimeError("reranker unavailable")
+    )
+    entity.entry.runtime_data = OpenAIServiceRuntime(
+        client=MagicMock(),
+        embedding_client=embedding_client,
+        embedding_memory=memory_store,
+        reranker_client=reranker_client,
+    )
+
+    recalled, close_matches = await entity._async_recall_embedding_memories(chat_log)
+
+    assert [match.record.record_id for match in recalled] == [
+        "record-0",
+        "record-1",
+        "record-2",
+    ]
+    assert close_matches == []
+
+
+async def test_embedding_recall_retains_close_excluded_matches():
+    """Automatic recall reports candidates close to its lowest selected score."""
+    entity = _entity_for_compaction(CONTEXT_TRUNCATE_STRATEGY_RETRIEVE)
+    entity.entry.entry_id = "endpoint-1"
+    entity.entry.data = {CONF_EMBEDDINGS: {CONF_EMBEDDINGS_MODEL: "embedding-model"}}
+    entity.subentry.subentry_id = "agent-1"
+    entity.subentry.data.update(
+        {
+            CONF_CONTEXT_RECALL_MAX_RESULTS: 5,
+            CONF_CONTEXT_RECALL_CLOSE_MATCH_TOLERANCE: "0.05",
+        }
+    )
+    chat_log = _compaction_chat_log()
+    chat_log.conversation_id = "conversation-1"
+    embedding_client = MagicMock()
+    embedding_client.embeddings.create = AsyncMock(
+        return_value=SimpleNamespace(
+            data=[SimpleNamespace(index=0, embedding=[1.0, 0.0])]
+        )
+    )
+    matches = [
+        EmbeddingMemoryMatch(
+            record=EmbeddingMemoryRecord(
+                record_id=f"record-{index}",
+                created_at=f"2026-01-0{index + 1}T00:00:00+00:00",
+                expires_at="2027-01-01T00:00:00+00:00",
+                model="embedding-model",
+                embedding=[1.0, 0.0],
+                searchable_text=f"memory {index}",
+                messages=[{"role": "user", "content": f"memory {index}"}],
+            ),
+            score=score,
+        )
+        for index, score in enumerate((0.9, 0.8, 0.7, 0.66, 0.5))
+    ]
+    memory_store = MagicMock()
+    memory_store.async_has_memories = AsyncMock(return_value=True)
+    memory_store.async_search = AsyncMock(return_value=matches)
+
+    with patch.object(
+        ExtendedOpenAIBaseLLMEntity,
+        "_embedding_runtime",
+        new_callable=PropertyMock,
+        return_value=(embedding_client, memory_store),
+    ):
+        selected, close = await entity._async_recall_embedding_memories(chat_log)
+
+    assert selected == matches[:3]
+    assert close == matches[3:4]
+    memory_store.async_search.assert_awaited_once()
+    assert memory_store.async_search.await_args.args[2] == 5
+
+
+async def test_embedding_recall_avoids_api_call_without_archived_history():
+    """A new conversation performs no unnecessary embeddings request."""
+    entity = _entity_for_compaction(CONTEXT_TRUNCATE_STRATEGY_RETRIEVE)
+    entity.entry.entry_id = "endpoint-1"
+    entity.entry.data = {CONF_EMBEDDINGS: {CONF_EMBEDDINGS_MODEL: "embedding-model"}}
+    entity.subentry.subentry_id = "agent-1"
+    chat_log = _compaction_chat_log()
+    chat_log.conversation_id = "conversation-1"
+    embedding_client = MagicMock()
+    embedding_client.embeddings.create = AsyncMock()
+    memory_store = MagicMock()
+    memory_store.async_has_memories = AsyncMock(return_value=False)
+
+    with patch.object(
+        ExtendedOpenAIBaseLLMEntity,
+        "_embedding_runtime",
+        new_callable=PropertyMock,
+        return_value=(embedding_client, memory_store),
+    ):
+        matches, close_matches = await entity._async_recall_embedding_memories(chat_log)
+
+    assert matches == []
+    assert close_matches == []
+    embedding_client.embeddings.create.assert_not_awaited()
+    memory_store.async_search.assert_not_called()
+
+
+async def test_embedding_recall_failure_is_non_destructive():
+    """A runtime recall failure omits optional context without truncating history."""
+    entity = _entity_for_compaction(CONTEXT_TRUNCATE_STRATEGY_RETRIEVE)
+    entity.entry.entry_id = "endpoint-1"
+    entity.entry.data = {CONF_EMBEDDINGS: {CONF_EMBEDDINGS_MODEL: "embedding-model"}}
+    entity.subentry.subentry_id = "agent-1"
+    chat_log = _compaction_chat_log()
+    chat_log.conversation_id = "conversation-1"
+    original_contents = list(chat_log.content)
+    embedding_client = MagicMock()
+    embedding_client.embeddings.create = AsyncMock(
+        side_effect=RuntimeError("endpoint unavailable")
+    )
+    memory_store = MagicMock()
+    memory_store.async_has_memories = AsyncMock(return_value=True)
+
+    with patch.object(
+        ExtendedOpenAIBaseLLMEntity,
+        "_embedding_runtime",
+        new_callable=PropertyMock,
+        return_value=(embedding_client, memory_store),
+    ):
+        matches, close_matches = await entity._async_recall_embedding_memories(chat_log)
+
+    assert matches == []
+    assert close_matches == []
+    assert chat_log.content == original_contents
+
+
+async def test_context_recall_execution_injects_current_conversation_id():
+    """The model cannot choose the conversation archive searched by recall."""
+    entity = _entity_for_compaction(CONTEXT_TRUNCATE_STRATEGY_RETRIEVE)
+    entity.hass = MagicMock()
+    entity._attr_entity_id = "conversation.test"
+    function = MagicMock()
+    function.execute = AsyncMock(return_value={"memories": [], "matches_returned": 0})
+    function_tool = {
+        "spec": {"name": "context_recall"},
+        "function": {
+            "type": "context_recall",
+            "entry_id": "endpoint-1",
+            "agent_id": "agent-1",
+        },
+    }
+    tool_input = MagicMock(
+        id="tool-call-1",
+        tool_name="context_recall",
+        tool_args={"query": "earlier preference"},
+    )
+    chat_log = MagicMock(conversation_id="conversation-1")
+
+    with patch(
+        "custom_components.extended_openai_conversation.entity.get_function",
+        return_value=function,
+    ):
+        tool_result, media_parts = await entity._execute_function_tool(
+            function_tool,
+            tool_input,
+            chat_log,
+            None,
+            [],
+        )
+
+    function.execute.assert_awaited_once_with(
+        entity.hass,
+        {
+            "type": "context_recall",
+            "entry_id": "endpoint-1",
+            "agent_id": "agent-1",
+            "conversation_id": "conversation-1",
+        },
+        {"query": "earlier preference"},
+        None,
+        [],
+    )
+    assert media_parts == []
+    assert _tool_result_data(tool_result) == {
+        "result": {"memories": [], "matches_returned": 0}
+    }
+
+
+async def test_browse_recalled_context_injects_current_conversation_id():
+    """The model cannot browse a snapshot from another conversation."""
+    entity = _entity_for_compaction(CONTEXT_TRUNCATE_STRATEGY_RETRIEVE)
+    entity.hass = MagicMock()
+    entity._attr_entity_id = "conversation.test"
+    function = MagicMock()
+    function.execute = AsyncMock(return_value={"memories": [], "current_page": 2})
+    function_tool = {
+        "spec": {"name": "browse_recalled_context"},
+        "function": {
+            "type": "browse_recalled_context",
+            "entry_id": "endpoint-1",
+            "agent_id": "agent-1",
+        },
+    }
+    tool_input = MagicMock(
+        id="tool-call-1",
+        tool_name="browse_recalled_context",
+        tool_args={"snapshot_id": "snapshot-1", "page": 2},
+    )
+    chat_log = MagicMock(conversation_id="conversation-1")
+
+    with patch(
+        "custom_components.extended_openai_conversation.entity.get_function",
+        return_value=function,
+    ):
+        tool_result, media_parts = await entity._execute_function_tool(
+            function_tool,
+            tool_input,
+            chat_log,
+            None,
+            [],
+        )
+
+    function.execute.assert_awaited_once_with(
+        entity.hass,
+        {
+            "type": "browse_recalled_context",
+            "entry_id": "endpoint-1",
+            "agent_id": "agent-1",
+            "conversation_id": "conversation-1",
+        },
+        {"snapshot_id": "snapshot-1", "page": 2},
+        None,
+        [],
+    )
+    assert media_parts == []
+    assert _tool_result_data(tool_result) == {
+        "result": {"memories": [], "current_page": 2}
+    }
+
+
+async def test_compaction_summarizes_old_history_and_keeps_latest_turn():
+    """Compaction stores a rolling summary without replacing the current reply."""
+    entity = _entity_for_compaction()
+    chat_log = _compaction_chat_log()
+    response = SimpleNamespace(
+        choices=[
+            SimpleNamespace(message=SimpleNamespace(content="The user prefers 20 C."))
+        ]
+    )
+
+    with (
+        patch.object(
+            ExtendedOpenAIBaseLLMEntity,
+            "_client",
+            new_callable=PropertyMock,
+            return_value=MagicMock(),
+        ),
+        patch(
+            "custom_components.extended_openai_conversation.context_management.manager."
+            "async_create_chat_completion",
+            new=AsyncMock(return_value=response),
+        ) as create_completion,
+    ):
+        await entity._truncate_message_history(
+            chat_log,
+            _RequestTokenUsage(prompt_tokens=100, total_tokens=1100),
+        )
+
+    assert [content.role for content in chat_log.content] == [
+        "system",
+        "assistant",
+        "user",
+        "assistant",
+    ]
+    assert chat_log.content[1].content == (
+        "Summary of earlier conversation:\nThe user prefers 20 C."
+    )
+    assert chat_log.content[-1].content == "You prefer 20 C."
+
+    request = create_completion.await_args.kwargs
+    assert request["stream"] is False
+    assert request.get("max_tokens", request.get("max_completion_tokens")) == 500
+    assert "tools" not in request
+    assert [message["role"] for message in request["messages"]] == [
+        "system",
+        "user",
+    ]
+    transcript = request["messages"][1]["content"]
+    assert "My preferred temperature is 20 C" in transcript
+    assert "What temperature do I prefer?" not in transcript
+
+
+async def test_compaction_uses_configured_prompt_and_preserves_recent_turns():
+    """Compaction uses the agent prompt and keeps the configured complete tail."""
+    entity = _entity_for_compaction()
+    entity.subentry.data.update(
+        {
+            CONF_CONTEXT_COMPACTION_PROMPT: "Preserve every confirmed identifier.",
+            CONF_CONTEXT_COMPACTION_RECENT_TURNS: 2,
+        }
+    )
+    chat_log = _compaction_chat_log()
+    chat_log.content[1:1] = [
+        conversation.UserContent(content="My device identifier is alpha-1"),
+        conversation.AssistantContent(
+            agent_id="conversation.test",
+            content="I will retain alpha-1.",
+        ),
+    ]
+    response = SimpleNamespace(
+        choices=[SimpleNamespace(message=SimpleNamespace(content="Earlier summary"))]
+    )
+
+    with (
+        patch.object(
+            ExtendedOpenAIBaseLLMEntity,
+            "_client",
+            new_callable=PropertyMock,
+            return_value=MagicMock(),
+        ),
+        patch(
+            "custom_components.extended_openai_conversation.context_management.manager."
+            "async_create_chat_completion",
+            new=AsyncMock(return_value=response),
+        ) as create_completion,
+        patch(
+            "custom_components.extended_openai_conversation.context_management.manager."
+            "async_get_context_compaction_text",
+            new=AsyncMock(
+                return_value=(
+                    "Résumé de la conversation précédente :",
+                    "Limitez le résumé à 500 jetons.",
+                )
+            ),
+        ),
+    ):
+        changed = await entity._compact_message_history(
+            chat_log,
+            _RequestTokenUsage(prompt_tokens=200, total_tokens=1200),
+            language="fr",
+        )
+
+    assert changed is True
+    assert create_completion.await_args.kwargs["messages"][0]["content"].startswith(
+        "Preserve every confirmed identifier."
+    )
+    assert create_completion.await_args.kwargs["messages"][0]["content"].endswith(
+        "Limitez le résumé à 500 jetons."
+    )
+    assert [content.content for content in chat_log.content] == [
+        "System prompt",
+        "Résumé de la conversation précédente :\nEarlier summary",
+        "My preferred temperature is 20 C",
+        "I will remember that preference.",
+        "What temperature do I prefer?",
+        "You prefer 20 C.",
+    ]
+
+
+async def test_compaction_chunks_oversized_history_by_complete_turn():
+    """Large histories are summarized through bounded complete-turn chunks."""
+    entity = _entity_for_compaction()
+    entity.subentry.data.update(
+        {
+            CONF_CONTEXT_THRESHOLD: 500,
+            CONF_CONTEXT_COMPACTION_TARGET: 400,
+            CONF_MAX_TOKENS: 100,
+        }
+    )
+    chat_log = MagicMock()
+    chat_log.content = [conversation.SystemContent(content="System prompt")]
+    for index in range(4):
+        chat_log.content.extend(
+            [
+                conversation.UserContent(content=f"Old request {index}: " + "x" * 400),
+                conversation.AssistantContent(
+                    agent_id="conversation.test",
+                    content=f"Old response {index}: " + "y" * 400,
+                ),
+            ]
+        )
+    chat_log.content.extend(
+        [
+            conversation.UserContent(content="Current request"),
+            conversation.AssistantContent(
+                agent_id="conversation.test", content="Current response"
+            ),
+        ]
+    )
+    create_completion = AsyncMock(
+        side_effect=[
+            SimpleNamespace(
+                choices=[SimpleNamespace(message=SimpleNamespace(content="Chunk one"))]
+            ),
+            SimpleNamespace(
+                choices=[SimpleNamespace(message=SimpleNamespace(content="Chunk two"))]
+            ),
+            SimpleNamespace(
+                choices=[
+                    SimpleNamespace(message=SimpleNamespace(content="Chunk three"))
+                ]
+            ),
+            SimpleNamespace(
+                choices=[
+                    SimpleNamespace(message=SimpleNamespace(content="Final summary"))
+                ]
+            ),
+        ]
+    )
+
+    with (
+        patch.object(
+            ExtendedOpenAIBaseLLMEntity,
+            "_client",
+            new_callable=PropertyMock,
+            return_value=MagicMock(),
+        ),
+        patch(
+            "custom_components.extended_openai_conversation.context_management.manager."
+            "async_create_chat_completion",
+            new=create_completion,
+        ),
+    ):
+        changed = await entity._compact_message_history(
+            chat_log,
+            _RequestTokenUsage(prompt_tokens=1000, total_tokens=1100),
+        )
+
+    assert changed is True
+    assert create_completion.await_count > 1
+    for call in create_completion.await_args_list:
+        request = call.kwargs
+        request_tokens = len(json.dumps(request["messages"])) // 4
+        output_tokens = request.get("max_tokens", request.get("max_completion_tokens"))
+        assert request_tokens + output_tokens <= 500
+    assert chat_log.content[-2].content == "Current request"
+    assert chat_log.content[-1].content == "Current response"
+
+
+async def test_compaction_reduces_retained_tail_before_summarizing():
+    """Compaction absorbs older retained turns instead of requesting one token."""
+    entity = _entity_for_compaction()
+    entity.subentry.data.update(
+        {
+            CONF_CONTEXT_THRESHOLD: 2000,
+            CONF_CONTEXT_COMPACTION_TARGET: 600,
+            CONF_CONTEXT_COMPACTION_RECENT_TURNS: 2,
+            CONF_MAX_TOKENS: 500,
+        }
+    )
+    chat_log = MagicMock()
+    chat_log.content = [
+        conversation.SystemContent(content="System prompt"),
+        conversation.UserContent(content="Old request"),
+        conversation.AssistantContent(
+            agent_id="conversation.test",
+            content="Old response",
+        ),
+        conversation.UserContent(content="Retained request " + "x" * 2000),
+        conversation.AssistantContent(
+            agent_id="conversation.test",
+            content="Retained response",
+        ),
+        conversation.UserContent(content="Current request"),
+        conversation.AssistantContent(
+            agent_id="conversation.test",
+            content="Current response",
+        ),
+    ]
+    response = SimpleNamespace(
+        choices=[SimpleNamespace(message=SimpleNamespace(content="Summary"))]
+    )
+
+    with (
+        patch.object(
+            ExtendedOpenAIBaseLLMEntity,
+            "_client",
+            new_callable=PropertyMock,
+            return_value=MagicMock(),
+        ),
+        patch(
+            "custom_components.extended_openai_conversation.context_management.manager."
+            "async_create_chat_completion",
+            new=AsyncMock(return_value=response),
+        ) as create_completion,
+    ):
+        changed = await entity._compact_message_history(
+            chat_log,
+            _RequestTokenUsage(prompt_tokens=800, total_tokens=1300),
+        )
+
+    assert changed is True
+    request = create_completion.await_args.kwargs
+    max_summary_tokens = request.get("max_tokens", request.get("max_completion_tokens"))
+    assert max_summary_tokens > 1
+    transcript = request["messages"][1]["content"]
+    assert "Old request" in transcript
+    assert "Retained request" in transcript
+    assert "Current request" not in transcript
+    assert [content.content for content in chat_log.content] == [
+        "System prompt",
+        "Summary of earlier conversation:\nSummary",
+        "Current request",
+        "Current response",
+    ]
+    assert chat_log.content[1].native == {"eoaic_rolling_summary": True}
+
+
+async def test_compaction_failure_falls_back_to_clear_strategy():
+    """A failed summary call still leaves a usable latest conversation turn."""
+    entity = _entity_for_compaction()
+    chat_log = _compaction_chat_log()
+
+    with (
+        patch.object(
+            ExtendedOpenAIBaseLLMEntity,
+            "_client",
+            new_callable=PropertyMock,
+            return_value=MagicMock(),
+        ),
+        patch(
+            "custom_components.extended_openai_conversation.context_management.manager."
+            "async_create_chat_completion",
+            new=AsyncMock(side_effect=RuntimeError("summary failed")),
+        ),
+    ):
+        await entity._truncate_message_history(
+            chat_log,
+            _RequestTokenUsage(prompt_tokens=100, total_tokens=1100),
+        )
+
+    assert [content.content for content in chat_log.content] == [
+        "System prompt",
+        "What temperature do I prefer?",
+        "You prefer 20 C.",
+    ]
+
+
+async def test_intra_turn_compaction_preserves_latest_completed_exchange():
+    """Older tool exchanges are summarized while the newest stays verbatim."""
+    entity = _entity_for_compaction()
+    chat_log = _intra_turn_chat_log()
+    response = SimpleNamespace(
+        choices=[SimpleNamespace(message=SimpleNamespace(content="Earlier findings"))]
+    )
+
+    with (
+        patch.object(
+            ExtendedOpenAIBaseLLMEntity,
+            "_client",
+            new_callable=PropertyMock,
+            return_value=MagicMock(),
+        ),
+        patch(
+            "custom_components.extended_openai_conversation.context_management.manager."
+            "async_create_chat_completion",
+            new=AsyncMock(return_value=response),
+        ) as create_completion,
+    ):
+        changed = await entity._reduce_intra_turn_history(
+            chat_log,
+            _RequestTokenUsage(prompt_tokens=100, total_tokens=600),
+        )
+
+    assert changed is True
+    summary_input = create_completion.await_args.kwargs["messages"][1]["content"]
+    assert "Tool result 1" in summary_input
+    assert "Tool result 2" in summary_input
+    assert "Tool result 3" not in summary_input
+    assert len(chat_log.content) == 5
+    assert chat_log.content[1].content == "Research this topic"
+    assert chat_log.content[2].content == (
+        "Summary of earlier conversation:\nEarlier findings"
+    )
+    assert chat_log.content[2].native == {"eoaic_intra_turn_summary": True}
+    assert chat_log.content[3].tool_calls[0].id == "call-3"
+    assert _tool_result_data(chat_log.content[4]) == {"result": "Tool result 3"}
+
+
+async def test_intra_turn_compaction_can_be_disabled():
+    """The advanced toggle leaves an oversized active turn unchanged."""
+    entity = _entity_for_compaction()
+    entity.subentry.data[CONF_CONTEXT_COMPACTION_INTRA_TURN] = False
+    chat_log = _intra_turn_chat_log()
+    original_contents = list(chat_log.content)
+
+    changed = await entity._reduce_intra_turn_history(
+        chat_log,
+        _RequestTokenUsage(prompt_tokens=100, total_tokens=600),
+    )
+
+    assert changed is False
+    assert chat_log.content == original_contents
+
+
+async def test_intra_turn_retrieval_stores_old_exchanges_temporarily():
+    """Retrieval keeps old exchanges in memory with their turn metadata."""
+    entity = _entity_for_compaction(CONTEXT_TRUNCATE_STRATEGY_RETRIEVE)
+    entity.entry.entry_id = "endpoint-1"
+    entity.entry.data = {CONF_EMBEDDINGS: {CONF_EMBEDDINGS_MODEL: "embedding-model"}}
+    entity.subentry.subentry_id = "agent-1"
+    chat_log = _intra_turn_chat_log()
+    current_turn_id = chat_log.content[1].created.isoformat()
+    embedding_client = MagicMock()
+    embedding_client.embeddings.create = AsyncMock(
+        side_effect=[
+            SimpleNamespace(data=[SimpleNamespace(index=0, embedding=[1.0, 0.0])]),
+            SimpleNamespace(data=[SimpleNamespace(index=0, embedding=[0.0, 1.0])]),
+        ]
+    )
+    memory_store = MagicMock()
+    memory_store.async_append = AsyncMock()
+    memory_store.async_append_temporary = AsyncMock()
+
+    with patch.object(
+        ExtendedOpenAIBaseLLMEntity,
+        "_embedding_runtime",
+        new_callable=PropertyMock,
+        return_value=(embedding_client, memory_store),
+    ):
+        changed = await entity._reduce_intra_turn_history(
+            chat_log,
+            _RequestTokenUsage(prompt_tokens=100, total_tokens=600),
+        )
+
+    assert changed is True
+    memory_store.async_append.assert_not_awaited()
+    records = memory_store.async_append_temporary.await_args.args[1]
+    assert len(records) == 2
+    assert {record.source for record in records} == {EMBEDDING_MEMORY_SOURCE_INTRA_TURN}
+    assert {record.turn_id for record in records} == {current_turn_id}
+    assert "context_recall" in chat_log.content[2].content
+    assert chat_log.content[3].tool_calls[0].id == "call-3"
+
+
+async def test_intra_turn_retrieval_falls_back_to_compaction():
+    """An embedding outage still permits safe intra-turn reduction."""
+    entity = _entity_for_compaction(CONTEXT_TRUNCATE_STRATEGY_RETRIEVE)
+    entity._archive_context_groups = AsyncMock(
+        side_effect=RuntimeError("embedding failed")
+    )
+    entity._summarize_compaction_groups = AsyncMock(
+        return_value=("Earlier tool context:", "Fallback summary")
+    )
+    chat_log = _intra_turn_chat_log()
+
+    changed = await entity._reduce_intra_turn_history(
+        chat_log,
+        _RequestTokenUsage(prompt_tokens=100, total_tokens=600),
+    )
+
+    assert changed is True
+    assert chat_log.content[2].content == ("Earlier tool context:\nFallback summary")
+    entity._summarize_compaction_groups.assert_awaited_once()
+
+
+async def test_compaction_rolls_previous_summary_into_next_summary():
+    """Later compaction summarizes the prior summary plus subsequent old turns."""
+    entity = _entity_for_compaction()
+    chat_log = _compaction_chat_log()
+    responses = [
+        SimpleNamespace(
+            choices=[SimpleNamespace(message=SimpleNamespace(content="Summary one"))]
+        ),
+        SimpleNamespace(
+            choices=[SimpleNamespace(message=SimpleNamespace(content="Summary two"))]
+        ),
+    ]
+
+    with (
+        patch.object(
+            ExtendedOpenAIBaseLLMEntity,
+            "_client",
+            new_callable=PropertyMock,
+            return_value=MagicMock(),
+        ),
+        patch(
+            "custom_components.extended_openai_conversation.context_management.manager."
+            "async_create_chat_completion",
+            new=AsyncMock(side_effect=responses),
+        ) as create_completion,
+    ):
+        usage = _RequestTokenUsage(prompt_tokens=100, total_tokens=1100)
+        await entity._truncate_message_history(chat_log, usage)
+        chat_log.content.extend(
+            [
+                conversation.UserContent(content="Remember anything else?"),
+                conversation.AssistantContent(
+                    agent_id="conversation.test",
+                    content="Nothing else yet.",
+                ),
+            ]
+        )
+        await entity._truncate_message_history(chat_log, usage)
+
+    second_transcript = create_completion.await_args_list[1].kwargs["messages"][1][
+        "content"
+    ]
+    assert "Summary of earlier conversation:\\nSummary one" in second_transcript
+    assert "What temperature do I prefer?" in second_transcript
+    assert [content.content for content in chat_log.content] == [
+        "System prompt",
+        "Summary of earlier conversation:\nSummary two",
+        "Remember anything else?",
+        "Nothing else yet.",
+    ]
+
+
+async def test_clear_strategy_does_not_call_summarizer():
+    """The existing clear strategy remains local and keeps the latest turn."""
+    entity = _entity_for_compaction("clear")
+    chat_log = _compaction_chat_log()
+
+    with patch(
+        "custom_components.extended_openai_conversation.context_management.manager."
+        "async_create_chat_completion",
+        new=AsyncMock(),
+    ) as create_completion:
+        await entity._truncate_message_history(
+            chat_log,
+            _RequestTokenUsage(prompt_tokens=100, total_tokens=1100),
+        )
+
+    create_completion.assert_not_awaited()
+    assert [content.content for content in chat_log.content] == [
+        "System prompt",
+        "What temperature do I prefer?",
+        "You prefer 20 C.",
+    ]
+
+
+async def test_retrieve_compact_archives_and_summarizes_the_same_history():
+    """Combined retrieval preserves verbatim turns before summarizing them."""
+    entity = _entity_for_compaction(CONTEXT_TRUNCATE_STRATEGY_RETRIEVE_COMPACT)
+    entity.entry.entry_id = "endpoint-1"
+    entity.entry.data = {CONF_EMBEDDINGS: {CONF_EMBEDDINGS_MODEL: "embedding-model"}}
+    entity.subentry.subentry_id = "agent-1"
+    chat_log = _compaction_chat_log()
+    chat_log.conversation_id = "conversation-1"
+    embedding_client = MagicMock()
+    embedding_client.embeddings.create = AsyncMock(
+        return_value=SimpleNamespace(
+            data=[SimpleNamespace(index=0, embedding=[1.0, 0.0])]
+        )
+    )
+    memory_store = MagicMock()
+    memory_store.async_append = AsyncMock()
+    summary_response = SimpleNamespace(
+        choices=[
+            SimpleNamespace(message=SimpleNamespace(content="The user prefers 20 C."))
+        ]
+    )
+
+    with (
+        patch.object(
+            ExtendedOpenAIBaseLLMEntity,
+            "_embedding_runtime",
+            new_callable=PropertyMock,
+            return_value=(embedding_client, memory_store),
+        ),
+        patch.object(
+            ExtendedOpenAIBaseLLMEntity,
+            "_client",
+            new_callable=PropertyMock,
+            return_value=MagicMock(),
+        ),
+        patch(
+            "custom_components.extended_openai_conversation.context_management.manager."
+            "async_create_chat_completion",
+            new=AsyncMock(return_value=summary_response),
+        ) as create_completion,
+    ):
+        changed = await entity._truncate_message_history(
+            chat_log,
+            _RequestTokenUsage(prompt_tokens=100, total_tokens=1100),
+        )
+
+    assert changed is True
+    embedding_input = embedding_client.embeddings.create.await_args.kwargs["input"]
+    assert len(embedding_input) == 1
+    assert "My preferred temperature is 20 C" in embedding_input[0]
+    summary_input = create_completion.await_args.kwargs["messages"][1]["content"]
+    assert "My preferred temperature is 20 C" in summary_input
+    records = memory_store.async_append.await_args.args[1]
+    assert [message["role"] for message in records[0].messages] == [
+        "user",
+        "assistant",
+    ]
+    assert records[0].messages[0]["content"] == "My preferred temperature is 20 C"
+    assert records[0].messages[1]["content"] == "I will remember that preference."
+    assert [content.content for content in chat_log.content] == [
+        "System prompt",
+        "Summary of earlier conversation:\nThe user prefers 20 C.",
+        "What temperature do I prefer?",
+        "You prefer 20 C.",
+    ]
+
+
+async def test_embedding_archival_batches_chunks_and_stores_messages_once():
+    """Chunked inputs respect the request limit and form one lossless record."""
+    entity = _entity_for_compaction(CONTEXT_TRUNCATE_STRATEGY_RETRIEVE)
+    entity.entry.entry_id = "endpoint-1"
+    entity.entry.data = {
+        CONF_EMBEDDINGS: {
+            CONF_EMBEDDINGS_MODEL: "embedding-model",
+        }
+    }
+    entity.subentry.data[CONF_EMBEDDING_CHUNK_SIZE] = 10
+    entity.subentry.subentry_id = "agent-1"
+    chat_log = _compaction_chat_log()
+    chat_log.conversation_id = "conversation-1"
+    embedding_client = MagicMock()
+    request_number = 0
+
+    async def create_embeddings(**kwargs):
+        nonlocal request_number
+        request_number += 1
+        inputs = kwargs["input"]
+        assert sum((len(value) + 3) // 4 for value in inputs) <= 10
+        return SimpleNamespace(
+            data=[
+                SimpleNamespace(
+                    index=index,
+                    embedding=[float(request_number), float(index)],
+                )
+                for index, _value in enumerate(inputs)
+            ]
+        )
+
+    embedding_client.embeddings.create = AsyncMock(side_effect=create_embeddings)
+    memory_store = MagicMock()
+    memory_store.async_append = AsyncMock()
+
+    with patch.object(
+        ExtendedOpenAIBaseLLMEntity,
+        "_embedding_runtime",
+        new_callable=PropertyMock,
+        return_value=(embedding_client, memory_store),
+    ):
+        changed = await entity._archive_message_history(chat_log)
+
+    assert changed is True
+    requests = embedding_client.embeddings.create.await_args_list
+    assert len(requests) > 1
+    assert all(len(request.kwargs["input"]) == 1 for request in requests)
+    embedding_inputs = [
+        value for request in requests for value in request.kwargs["input"]
+    ]
+    assert len(embedding_inputs) > 1
+    assert all(len(value) <= 40 for value in embedding_inputs)
+    records = memory_store.async_append.await_args.args[1]
+    assert len(records) == 1
+    assert len(records[0].additional_chunks) == len(embedding_inputs) - 1
+    assert [
+        records[0].embedding[0],
+        *(chunk.embedding[0] for chunk in records[0].additional_chunks),
+    ] == [float(index) for index in range(1, len(embedding_inputs) + 1)]
+    assert [message["role"] for message in records[0].messages] == [
+        "user",
+        "assistant",
+    ]
+
+
+async def test_keyword_archival_stores_raw_messages_without_embedding_request():
+    """Literal retrieval archives original history without an embedding client."""
+    entity = _entity_for_compaction()
+    entity.entry.entry_id = "endpoint-1"
+    entity.subentry.subentry_id = "agent-1"
+    entity.subentry.data[CONF_CONTEXT_TRUNCATE_STRATEGY] = [
+        CONTEXT_PRESERVATION_METHOD_KEYWORD
+    ]
+    memory_store = MagicMock()
+    memory_store.async_append = AsyncMock()
+    entity.entry.runtime_data = OpenAIServiceRuntime(
+        client=MagicMock(), embedding_memory=memory_store
+    )
+    chat_log = _compaction_chat_log()
+    chat_log.conversation_id = "conversation-1"
+
+    changed = await entity._archive_message_history(chat_log)
+
+    assert changed is True
+    records = memory_store.async_append.await_args.args[1]
+    assert len(records) == 1
+    assert records[0].model is None
+    assert records[0].embedding == []
+    assert [message["content"] for message in records[0].messages] == [
+        "My preferred temperature is 20 C",
+        "I will remember that preference.",
+    ]
+
+
+async def test_keyword_archival_survives_embedding_failure_when_both_enabled():
+    """A vector outage does not discard the shared literal-search archive."""
+    entity = _entity_for_compaction()
+    entity.entry.entry_id = "endpoint-1"
+    entity.entry.data = {CONF_EMBEDDINGS: {CONF_EMBEDDINGS_MODEL: "embedding-model"}}
+    entity.subentry.subentry_id = "agent-1"
+    entity.subentry.data[CONF_CONTEXT_TRUNCATE_STRATEGY] = [
+        CONTEXT_PRESERVATION_METHOD_EMBEDDINGS,
+        CONTEXT_PRESERVATION_METHOD_KEYWORD,
+    ]
+    embedding_client = MagicMock()
+    embedding_client.embeddings.create = AsyncMock(
+        side_effect=RuntimeError("embedding unavailable")
+    )
+    memory_store = MagicMock()
+    memory_store.async_append = AsyncMock()
+    chat_log = _compaction_chat_log()
+    chat_log.conversation_id = "conversation-1"
+
+    with patch.object(
+        ExtendedOpenAIBaseLLMEntity,
+        "_embedding_runtime",
+        new_callable=PropertyMock,
+        return_value=(embedding_client, memory_store),
+    ):
+        changed = await entity._archive_message_history(chat_log)
+
+    assert changed is True
+    records = memory_store.async_append.await_args.args[1]
+    assert len(records) == 1
+    assert records[0].model is None
+    assert records[0].embedding == []
+
+
+async def test_embedding_archival_adapts_to_endpoint_context_limit():
+    """Archival subdivides a rejected estimate and retains all searchable text."""
+    entity = _entity_for_compaction(CONTEXT_TRUNCATE_STRATEGY_RETRIEVE)
+    entity.entry.entry_id = "endpoint-1"
+    entity.entry.data = {
+        CONF_EMBEDDINGS: {
+            CONF_EMBEDDINGS_MODEL: "embedding-model",
+        }
+    }
+    entity.subentry.data[CONF_EMBEDDING_CHUNK_SIZE] = 4000
+    entity.subentry.subentry_id = "agent-1"
+    chat_log = _compaction_chat_log()
+    chat_log.conversation_id = "conversation-1"
+    embedding_client = MagicMock()
+    embedding_client.embeddings.create = AsyncMock(
+        side_effect=[
+            RuntimeError("request (8453 tokens) exceeds the available context size"),
+            SimpleNamespace(data=[SimpleNamespace(index=0, embedding=[1.0])]),
+            SimpleNamespace(data=[SimpleNamespace(index=0, embedding=[2.0])]),
+        ]
+    )
+    memory_store = MagicMock()
+    memory_store.async_append = AsyncMock()
+
+    with patch.object(
+        ExtendedOpenAIBaseLLMEntity,
+        "_embedding_runtime",
+        new_callable=PropertyMock,
+        return_value=(embedding_client, memory_store),
+    ):
+        changed = await entity._archive_message_history(chat_log)
+
+    assert changed is True
+    assert embedding_client.embeddings.create.await_count == 3
+    records = memory_store.async_append.await_args.args[1]
+    assert len(records) == 1
+    assert len(records[0].additional_chunks) == 1
+    assert "".join(chunk.searchable_text for chunk in records[0].chunks).startswith(
+        '[{"role": "user", "content": "My preferred temperature is 20 C"}'
+    )
+
+
+async def test_embedding_archival_excludes_generated_compaction_summaries():
+    """Retrieval memory contains original history but no generated summaries."""
+    entity = _entity_for_compaction(CONTEXT_TRUNCATE_STRATEGY_RETRIEVE)
+    entity.entry.entry_id = "endpoint-1"
+    entity.entry.data = {CONF_EMBEDDINGS: {CONF_EMBEDDINGS_MODEL: "embedding-model"}}
+    entity.subentry.subentry_id = "agent-1"
+    chat_log = MagicMock()
+    chat_log.conversation_id = "conversation-1"
+    chat_log.content = [
+        conversation.SystemContent(content="System prompt"),
+        conversation.AssistantContent(
+            agent_id="conversation.test",
+            content="Generated rolling summary",
+            native={"eoaic_rolling_summary": True},
+        ),
+        conversation.UserContent(content="Original user fact"),
+        conversation.AssistantContent(
+            agent_id="conversation.test",
+            content="Generated intra-turn summary",
+            native={"eoaic_intra_turn_summary": True},
+        ),
+        conversation.AssistantContent(
+            agent_id="conversation.test", content="Original assistant response"
+        ),
+        conversation.UserContent(content="Current request"),
+        conversation.AssistantContent(
+            agent_id="conversation.test", content="Current response"
+        ),
+    ]
+    embedding_client = MagicMock()
+    embedding_client.embeddings.create = AsyncMock(
+        return_value=SimpleNamespace(data=[SimpleNamespace(index=0, embedding=[1.0])])
+    )
+    memory_store = MagicMock()
+    memory_store.async_append = AsyncMock()
+
+    with patch.object(
+        ExtendedOpenAIBaseLLMEntity,
+        "_embedding_runtime",
+        new_callable=PropertyMock,
+        return_value=(embedding_client, memory_store),
+    ):
+        changed = await entity._archive_message_history(chat_log)
+
+    assert changed is True
+    records = memory_store.async_append.await_args.args[1]
+    assert len(records) == 1
+    assert [message["content"] for message in records[0].messages] == [
+        "Original user fact",
+        "Original assistant response",
+    ]
+    embedded_text = "".join(chunk.searchable_text for chunk in records[0].chunks)
+    assert "Generated rolling summary" not in embedded_text
+    assert "Generated intra-turn summary" not in embedded_text
+
+
+async def test_retrieve_compact_uses_archive_when_summarization_fails():
+    """A safely archived segment can be removed when summarization fails."""
+    entity = _entity_for_compaction(CONTEXT_TRUNCATE_STRATEGY_RETRIEVE_COMPACT)
+    entity._archive_message_history = AsyncMock(return_value=True)
+    entity._compact_message_history = AsyncMock(
+        side_effect=RuntimeError("summary failed")
+    )
+    chat_log = _compaction_chat_log()
+
+    changed = await entity._truncate_message_history(
+        chat_log,
+        _RequestTokenUsage(prompt_tokens=100, total_tokens=1100),
+    )
+
+    assert changed is True
+    assert [content.content for content in chat_log.content] == [
+        "System prompt",
+        "What temperature do I prefer?",
+        "You prefer 20 C.",
+    ]
+
+
+async def test_retrieve_compact_compacts_when_archival_fails():
+    """A retrieval outage does not prevent the configured rolling summary."""
+    entity = _entity_for_compaction(CONTEXT_TRUNCATE_STRATEGY_RETRIEVE_COMPACT)
+    entity._archive_message_history = AsyncMock(
+        side_effect=RuntimeError("embedding failed")
+    )
+    entity._compact_message_history = AsyncMock(return_value=True)
+    chat_log = _compaction_chat_log()
+
+    changed = await entity._truncate_message_history(
+        chat_log,
+        _RequestTokenUsage(prompt_tokens=100, total_tokens=1100),
+    )
+
+    assert changed is True
+    entity._compact_message_history.assert_awaited_once()
+
+
+async def test_transform_stream_records_usage_without_compacting_mid_stream():
+    """Threshold handling is deferred until the completed agent turn."""
+    entity = _entity_for_stream()
+    entity._truncate_message_history = AsyncMock()
+    chat_log = MagicMock()
+    usage = _RequestTokenUsage()
+
+    async def _stream():
+        yield SimpleNamespace(
+            choices=[],
+            usage=SimpleNamespace(
+                prompt_tokens=900,
+                completion_tokens=200,
+                total_tokens=1100,
+            ),
+        )
+
+    assert [
+        delta async for delta in entity._transform_stream(chat_log, _stream(), usage)
+    ] == [{"role": "assistant"}]
+    assert usage == _RequestTokenUsage(prompt_tokens=900, total_tokens=1100)
+    entity._truncate_message_history.assert_not_awaited()

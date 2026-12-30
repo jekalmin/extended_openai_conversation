@@ -40,11 +40,11 @@ general, you just have to let model know what devices you have by
 
 ### HACS (recommended)
 
-[![Open your Home Assistant instance and open a repository inside the Home Assistant Community Store.](https://my.home-assistant.io/badges/hacs_repository.svg)](https://my.home-assistant.io/redirect/hacs_repository/?owner=outsharked&repository=extended-openai-conversation-2&category=integration)
+[![Open your Home Assistant instance and open a repository inside the Home Assistant Community Store.](https://my.home-assistant.io/badges/hacs_repository.svg)](https://my.home-assistant.io/redirect/hacs_repository/?owner=shopsD&repository=extended_openai_conversation&category=integration)
 
 1. Click the button above, or in Home Assistant go to HACS > Integrations > ⋮
    (top right) > Custom repositories and add repository URL
-   `https://github.com/outsharked/extended-openai-conversation-2`, category
+   `https://github.com/shopsD/extended_openai_conversation`, category
    `Integration`
 2. Find "Extended OpenAI Conversation" in HACS and install it
 
@@ -71,44 +71,12 @@ general, you just have to let model know what devices you have by
 
    </details>
 
-## Migrating from the original repository
+## Existing installations
 
-This repository keeps the same integration domain
-(`extended_openai_conversation`) as the original, so it's a drop-in replacement.
-Home Assistant stores your config entry — API key, conversation agent selection,
-per-agent options (model, functions YAML, skills, etc.) — in its own internal
-storage, entirely separate from the integration's code files. Swapping the code
-underneath does **not** touch that data, so nothing needs reconfiguring.
-
-**If you installed the original manually** (copied the folder into
-`custom_components/` yourself, not through HACS): just overwrite
-`custom_components/extended_openai_conversation/` with this repository's version
-and restart Home Assistant. That's it.
-
-**If you installed the original via HACS:**
-
-1. In HACS > Integrations, find "extended_openai_conversation" (search for it if
-   it's not immediately visible) and choose **Remove** from its ⋮ menu.
-2. HACS will show a warning that the integration is currently configured, with
-   two buttons: **Ignore** and **Navigate**:
-
-   <img width="500" alt="HACS warning: Integration is configured, with Ignore and Navigate buttons" src="docs/images/migration/hacs-integration-configured-warning.png">
-
-   **Click "Ignore"** — despite the label, this proceeds with the removal, not
-   away from it. **Do not click "Navigate"**: that takes you to delete the
-   config entry first, which _would_ wipe your API key and options, and isn't
-   necessary.
-
-3. A second dialog then asks you to confirm removal. **Click "Yes, remove."**
-4. This only deletes the old code files and un-tracks it in HACS — your config
-   entry is untouched throughout. Devices & Services may briefly show the
-   integration as missing/broken until step 5; that's expected.
-5. Add _this_ repository as a custom repository and install it (see
-   [Installation](#installation) above — this step, unlike removing the
-   original, does use Custom repositories, since this repository isn't in the
-   default store), then restart Home Assistant. Your existing config entry
-   automatically picks up the new code — no need to re-add the integration or
-   redo any settings.
+This fork uses the same `extended_openai_conversation` integration domain as
+the original integration and Extended OpenAI Conversation 2. Only one version
+can be installed under that domain at a time. Back up Home Assistant before
+switching repositories, and verify the configuration after restarting.
 
 ## Preparation
 
@@ -222,6 +190,22 @@ message, and `Disabled` omits its automatic insertion.
 - You can also manually specify a tool to manually expose to a conversation Agent in the prompt settings by telling it the server ID and tool name however, this method will not bypass any disabled tool filtering
 - The integration will always check for MCP server connectivity during configuration even if `Perform initial tool discovery` is disabled.
 - **SECURITY:** Only connect to MCP servers you trust and ensure their instructions do not contain malicious prompt injections
+
+### Compaction
+The integration will perform compaction based on the specified compaction strategies and targeted token limits
+- Rolling Summary: When the context limit is reached, the integration will send the entire conversation to your AI Endpoint to summarise the entire conversation then will replace the old messages with the summary. It will attempt to preserve up to the specified number of messages verbatim, however if this still exceeds the target token limit, it will keep summarising until the limit is reduced and delete the old messages. This is a lossy compaction
+- Semantic embedding recall: If an embeddings endpoint has been added, then the old messages will be stored in a local embeddings database verbatim. When any message is sent, the integration will perform an embeddings lookup for old messages related to the current message and supply that to the agent alongside the current message for additional context. The agent can also use built in functions to search the current conversation history for related messages. The old messages are still deleted from the conversation but are stored locally and supplied to the agent based on similarity
+- Literal text recall: While similar to embeddings, this does a literal text based lookup of old messages in the conversation. This does not happen automatically and requires the agent to specifically lookup the old message for matching text
+
+**NOTES**
+- Because embeddings uses semantic similarity, a reranking model can also be provided to increase the likely hood of matches. A tolerance before the integration drops similarities can also be specified. These messages are available for the agent to search on each message turn including recollection snapshots that the agent can cycle through. This is designed in such a way that each recall operates in a fixed "page" size to prevent the recollection exceeding the context limit again.
+- The message searches do not operate across conversations and are local only to the present conversation.
+- While the messages are stored in the local Home Assistant instance, a configurable expirey time is provided at which point the old messages and embeddings data is completely deleted permanently. They can also be deleted manually by enabling the clear toggles in the advanced tabs
+- When enabling multiple forms of compaction, the system will perform a fallback, starting with embeddings, then falling back to rolling summary before falling back to deletion if the others fail.
+- It is recommended to use at least `literal text` especially for long conversations as this allows the agents to recall older messages verbatim, that may have been dropped from the current context
+- Intra turn compaction allows the integration to compact results returned from an agents tool operations during a single turn, which can occur during deeper/more complex operations
+-`browse_recalled_context`, `context_recall` and `context_search` are reserved function names for this integration and relate to compaction. They cannot be used for custom functions. The availability/visibility of these tools to the agent depends on which compaction strategy is enabled for that agent
+
 ### Functions
 
 #### Supported function types
@@ -309,7 +293,7 @@ Reserved Parameters:
 
 - `delay`: If specified, function will be executed in background after a delay.
   See
-  [example](https://github.com/outsharked/extended-openai-conversation-2/tree/develop/examples/function/timer).
+  [example](https://github.com/shopsD/extended_openai_conversation/tree/develop/examples/function/timer).
   - ```yaml
     delay:
       type: object
@@ -349,7 +333,7 @@ directory. You can download skills from the repository or create your own.
    - Select skills to enable from the list
 
 For detailed information about creating and managing skills, see
-[Skills Documentation](https://github.com/outsharked/extended-openai-conversation-2/tree/develop/examples/skills).
+[Skills Documentation](https://github.com/shopsD/extended_openai_conversation/tree/develop/examples/skills).
 
 ## Function Usage
 
@@ -363,7 +347,7 @@ able to let OpenAI call your function.
 #### 1-1. Get current weather
 
 For real world example, see
-[weather](https://github.com/outsharked/extended-openai-conversation-2/tree/develop/examples/function/weather).<br/>
+[weather](https://github.com/shopsD/extended_openai_conversation/tree/develop/examples/function/weather).<br/>
 This is just an example from
 [OpenAI documentation](https://platform.openai.com/docs/guides/function-calling/common-use-cases)
 
@@ -898,7 +882,7 @@ The MCP functions are embedded in and automatically provided to the agent when a
 ## Practical Usage
 
 See more practical
-[examples](https://github.com/outsharked/extended-openai-conversation-2/tree/develop/examples).
+[examples](https://github.com/shopsD/extended_openai_conversation/tree/develop/examples).
 
 For comprehensive documentation, visit
 [https://extended-openai-conversation.mintlify.app](https://extended-openai-conversation.mintlify.app).

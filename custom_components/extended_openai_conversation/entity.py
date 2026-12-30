@@ -38,6 +38,10 @@ from homeassistant.util import slugify
 from .const import (
     CONF_BASE_URL,
     CONF_CHAT_MODEL,
+    CONF_CONTEXT_COMPACTION_RECENT_TURNS,
+    CONF_CONTEXT_RECALL_MAX_TOKENS,
+    CONF_CONTEXT_RECALL_SNAPSHOT_TTL_TIME,
+    CONF_CONTEXT_RECALL_SNAPSHOT_TTL_TURNS,
     CONF_CONTEXT_THRESHOLD,
     CONF_CONTEXT_TRUNCATE_STRATEGY,
     CONF_EXTRA_BODY,
@@ -54,7 +58,13 @@ from .const import (
     CONF_SHORTEN_TOOL_CALL_ID,
     CONF_TEMPERATURE,
     CONF_TOP_P,
+    CONTEXT_MANAGEMENT_FUNCTION_NAMES,
+    CONTEXT_PRESERVATION_METHOD_EMBEDDINGS,
     DEFAULT_CHAT_MODEL,
+    DEFAULT_CONTEXT_COMPACTION_RECENT_TURNS,
+    DEFAULT_CONTEXT_RECALL_MAX_TOKENS,
+    DEFAULT_CONTEXT_RECALL_SNAPSHOT_TTL_TIME,
+    DEFAULT_CONTEXT_RECALL_SNAPSHOT_TTL_TURNS,
     DEFAULT_CONTEXT_THRESHOLD,
     DEFAULT_CONTEXT_TRUNCATE_STRATEGY,
     DEFAULT_EXTRA_BODY,
@@ -75,17 +85,36 @@ from .const import (
     MCP_CONTEXT_PLACEMENT_DEDICATED_SYSTEM,
     MCP_CONTEXT_PLACEMENT_DISABLED,
     MCP_CONTEXT_PLACEMENT_USER,
+    MCP_FUNCTION_NAME,
 )
+from .context_management import (
+    EmbeddingMemoryStore,
+    RecallSnapshotScope,
+    context_preservation_methods,
+    embedding_history_retention,
+    normalize_recall_snapshot_ttl_turns,
+)
+from .context_management.active_context import _bound_active_recalled_context
+from .context_management.compaction import (
+    RequestTokenUsage as _RequestTokenUsage,
+    _estimate_serialized_tokens,
+    _without_embedded_media,
+)
+from .context_management.manager import ContextManagementMixin
+from .context_management.recall import ContextRecallMixin
+from .context_management.recall_result import build_paginated_recall_result
 from .exceptions import FunctionNotFound, ParseArgumentsFailed, TokenLengthExceededError
 from .functions import get_function
 from .functions.mcp import build_mcp_function_tool
 from .helpers import (
     async_create_chat_completion,
+    async_get_embedding_recall_prefix,
     async_get_mcp_default_prompt,
     get_model_config,
 )
 from .mcp_client import MCPContextRenderer
 from .mcp_service_manager import MCPServiceManager
+from .runtime import OpenAIServiceRuntime
 
 if TYPE_CHECKING:
     from . import ExtendedOpenAIConfigEntry
@@ -525,11 +554,13 @@ def _convert_content_to_param(
         ],
     ]
     | None = None,
+    tool_result_overrides: dict[int, Any] | None = None,
 ) -> list[ChatCompletionMessageParam]:
     """Convert chat log content to OpenAI message format."""
     messages: list[ChatCompletionMessageParam] = []
     attachment_parts = attachment_parts or {}
     tool_media_parts = tool_media_parts or {}
+    tool_result_overrides = tool_result_overrides or {}
     pending_tool_media: list[
         ChatCompletionContentPartTextParam
         | ChatCompletionContentPartImageParam
@@ -605,13 +636,14 @@ def _convert_content_to_param(
                 msg["content"] = None
             messages.append(msg)
         elif content.role == "tool_result":
+            tool_result = tool_result_overrides.get(index, _tool_result_data(content))
             messages.append(
                 {
                     "role": "tool",
                     "tool_call_id": _shorten_tool_call_id(content.tool_call_id)
                     if shorten_tool_call_id
                     else content.tool_call_id,
-                    "content": orjson.dumps(_tool_result_data(content)).decode(),
+                    "content": orjson.dumps(tool_result).decode(),
                 }
             )
             if media_parts := tool_media_parts.get(content.tool_call_id):
@@ -629,7 +661,7 @@ def _convert_content_to_param(
     return messages
 
 
-class ExtendedOpenAIBaseLLMEntity(Entity):
+class ExtendedOpenAIBaseLLMEntity(ContextRecallMixin, ContextManagementMixin, Entity):
     """Extended OpenAI base entity."""
 
     _attr_has_entity_name = True
@@ -656,10 +688,35 @@ class ExtendedOpenAIBaseLLMEntity(Entity):
     @property
     def _client(self) -> AsyncClient:
         """Return the OpenAI client."""
-        client = self.entry.runtime_data
-        if not isinstance(client, AsyncClient):
+        runtime = self.entry.runtime_data
+        if not isinstance(runtime, OpenAIServiceRuntime):
             raise TypeError("An OpenAI entity requires an OpenAI client")
-        return client
+        return runtime.client
+
+    @property
+    def _embedding_runtime(
+        self,
+    ) -> tuple[AsyncClient, EmbeddingMemoryStore]:
+        """Return the configured embeddings client and memory store."""
+        runtime = self.entry.runtime_data
+        if (
+            not isinstance(runtime, OpenAIServiceRuntime)
+            or runtime.embedding_client is None
+            or runtime.embedding_memory is None
+        ):
+            raise HomeAssistantError("Embedding retrieval is not configured")
+        return runtime.embedding_client, runtime.embedding_memory
+
+    @property
+    def _context_memory(self) -> EmbeddingMemoryStore:
+        """Return the lossless conversation archive."""
+        runtime = self.entry.runtime_data
+        if (
+            not isinstance(runtime, OpenAIServiceRuntime)
+            or runtime.embedding_memory is None
+        ):
+            raise HomeAssistantError("Conversation retrieval is not configured")
+        return runtime.embedding_memory
 
     def _get_mcp_function_tools(self) -> list[dict[str, Any]]:
         """Return the MCP dispatcher when servers are assigned to this agent."""
@@ -667,6 +724,12 @@ class ExtendedOpenAIBaseLLMEntity(Entity):
         if not server_ids:
             return []
         return [build_mcp_function_tool(server_ids)]
+
+    def _get_internal_function_tools(self) -> list[dict[str, Any]]:
+        """Return integration-managed tools enabled for this agent."""
+        return (
+            self._get_mcp_function_tools() + self._get_context_recall_function_tools()
+        )
 
     async def _async_get_mcp_agent_context(self, language: str) -> MCPAgentContext:
         """Build template values and automatic context for assigned MCP services."""
@@ -743,14 +806,6 @@ class ExtendedOpenAIBaseLLMEntity(Entity):
         # Get model-specific configuration
         model_config = get_model_config(model, self.entry.data.get(CONF_BASE_URL))
 
-        # Encoding reads attachment files from disk - run in an executor, and
-        # do it once up front since chat_log.content only grows (attachments
-        # already present keep the same index across the tool-calling loop
-        # below).
-        attachment_parts = await self.hass.async_add_executor_job(
-            encode_attachments, chat_log.content
-        )
-
         language = (
             llm_context.language
             if llm_context is not None and llm_context.language is not None
@@ -759,30 +814,12 @@ class ExtendedOpenAIBaseLLMEntity(Entity):
         if mcp_context is None:
             mcp_context = await self._async_get_mcp_agent_context(language)
 
-        converted_messages = _convert_content_to_param(
-            chat_log.content, shorten_tool_call_id, attachment_parts
-        )
         permanent_tools_placement = self.subentry.data.get(
             CONF_MCP_PERMANENT_TOOLS_PLACEMENT
         )
         default_prompt_placement = self.subentry.data.get(
             CONF_MCP_DEFAULT_PROMPT_PLACEMENT
         )
-        if permanent_tools_placement is None and default_prompt_placement is None:
-            mcp_context_messages = self._mcp_context_messages(mcp_context)
-            messages: list[ChatCompletionMessageParam] = [
-                *mcp_context_messages,
-                *converted_messages,
-            ]
-        else:
-            mcp_context_messages = []
-            _place_mcp_agent_context(
-                converted_messages,
-                mcp_context,
-                permanent_tools_placement or DEFAULT_MCP_PERMANENT_TOOLS_PLACEMENT,
-                default_prompt_placement or DEFAULT_MCP_DEFAULT_PROMPT_PLACEMENT,
-            )
-            messages = converted_messages
         tool_media_parts: dict[
             str,
             list[
@@ -790,6 +827,136 @@ class ExtendedOpenAIBaseLLMEntity(Entity):
                 | ChatCompletionContentPartInputAudioParam
             ],
         ] = {}
+        retrieval_enabled = (
+            CONTEXT_PRESERVATION_METHOD_EMBEDDINGS
+            in context_preservation_methods(
+                options.get(
+                    CONF_CONTEXT_TRUNCATE_STRATEGY,
+                    DEFAULT_CONTEXT_TRUNCATE_STRATEGY,
+                )
+            )
+        )
+        recall_prefix = (
+            await async_get_embedding_recall_prefix(self.hass, language)
+            if retrieval_enabled
+            else ""
+        )
+        recall_max_tokens = int(
+            options.get(
+                CONF_CONTEXT_RECALL_MAX_TOKENS,
+                DEFAULT_CONTEXT_RECALL_MAX_TOKENS,
+            )
+        )
+        recall_snapshot_ttl_turns = normalize_recall_snapshot_ttl_turns(
+            options.get(
+                CONF_CONTEXT_RECALL_SNAPSHOT_TTL_TURNS,
+                DEFAULT_CONTEXT_RECALL_SNAPSHOT_TTL_TURNS,
+            )
+        )
+        recall_snapshot_ttl_time = embedding_history_retention(
+            options.get(
+                CONF_CONTEXT_RECALL_SNAPSHOT_TTL_TIME,
+                DEFAULT_CONTEXT_RECALL_SNAPSHOT_TTL_TIME,
+            )
+        )
+        runtime = self.entry.runtime_data
+        conversation_id = chat_log.conversation_id
+        recall_snapshot_scope = (
+            RecallSnapshotScope(
+                agent_id=self.subentry.subentry_id,
+                conversation_id=conversation_id,
+            )
+            if isinstance(runtime, OpenAIServiceRuntime)
+            and isinstance(conversation_id, str)
+            and conversation_id
+            else None
+        )
+        if isinstance(runtime, OpenAIServiceRuntime):
+            runtime.recall_snapshots.advance_turn(self.subentry.subentry_id)
+
+        (
+            recalled_memories,
+            close_recalled_memories,
+        ) = await self._async_recall_embedding_memories(chat_log)
+        recall_result: dict[str, Any] | None = None
+        automatic_snapshot_id: str | None = None
+
+        def _refresh_recall_result() -> None:
+            """Rebuild automatic recall and discard any superseded snapshot."""
+            nonlocal automatic_snapshot_id, recall_result
+            if (
+                automatic_snapshot_id is not None
+                and recall_snapshot_scope is not None
+                and isinstance(runtime, OpenAIServiceRuntime)
+            ):
+                runtime.recall_snapshots.discard(
+                    recall_snapshot_scope, automatic_snapshot_id
+                )
+            automatic_snapshot_id = None
+            recall_result = None
+            if not recalled_memories:
+                return
+            recall_result = build_paginated_recall_result(
+                recalled_memories,
+                recall_max_tokens,
+                close_matches=close_recalled_memories,
+                snapshot_store=(
+                    runtime.recall_snapshots
+                    if isinstance(runtime, OpenAIServiceRuntime)
+                    else None
+                ),
+                snapshot_scope=recall_snapshot_scope,
+                snapshot_ttl_turns=recall_snapshot_ttl_turns,
+                snapshot_ttl_time=recall_snapshot_ttl_time,
+                include_relevance=False,
+            )
+            snapshot_id = recall_result.get("snapshot_id")
+            if isinstance(snapshot_id, str):
+                automatic_snapshot_id = snapshot_id
+
+        _refresh_recall_result()
+
+        async def _build_request_messages() -> list[ChatCompletionMessageParam]:
+            """Build messages again after history has potentially changed."""
+            bounded_recall_result, tool_result_overrides = (
+                _bound_active_recalled_context(
+                    chat_log.content,
+                    recall_result,
+                    recall_max_tokens,
+                )
+            )
+            attachment_parts = await self.hass.async_add_executor_job(
+                encode_attachments, chat_log.content
+            )
+            converted_messages = _convert_content_to_param(
+                chat_log.content,
+                shorten_tool_call_id,
+                attachment_parts,
+                tool_media_parts,
+                tool_result_overrides,
+            )
+            self._place_embedding_recall(
+                converted_messages,
+                bounded_recall_result,
+                recall_prefix,
+            )
+            if permanent_tools_placement is None and default_prompt_placement is None:
+                context_messages = self._mcp_context_messages(mcp_context)
+                messages: list[ChatCompletionMessageParam] = [
+                    *context_messages,
+                    *converted_messages,
+                ]
+                return messages
+
+            _place_mcp_agent_context(
+                converted_messages,
+                mcp_context,
+                permanent_tools_placement or DEFAULT_MCP_PERMANENT_TOOLS_PLACEMENT,
+                default_prompt_placement or DEFAULT_MCP_DEFAULT_PROMPT_PLACEMENT,
+            )
+            return converted_messages
+
+        messages = await _build_request_messages()
 
         # Build functions list from custom functions
         tools: list[ChatCompletionToolParam] = [
@@ -865,11 +1032,76 @@ class ExtendedOpenAIBaseLLMEntity(Entity):
             tool_kwargs["tool_choice"] = "auto"
 
         # To prevent infinite loops, we limit the number of iterations
+        token_usage = _RequestTokenUsage()
         for n_requests in range(MAX_TOOL_ITERATIONS):
             # Update tool_choice based on function call count
             # -1 means unlimited function calls
             if tools and 0 <= max_function_calls <= n_requests:
                 tool_kwargs["tool_choice"] = "none"
+
+            threshold = int(
+                options.get(CONF_CONTEXT_THRESHOLD, DEFAULT_CONTEXT_THRESHOLD)
+            )
+            recent_turns_override = max(
+                0,
+                int(
+                    options.get(
+                        CONF_CONTEXT_COMPACTION_RECENT_TURNS,
+                        DEFAULT_CONTEXT_COMPACTION_RECENT_TURNS,
+                    )
+                ),
+            )
+            while True:
+                estimated_prompt_tokens = _estimate_serialized_tokens(
+                    _without_embedded_media(
+                        {"messages": messages, "tools": tool_kwargs.get("tools", [])}
+                    )
+                )
+                if estimated_prompt_tokens + int(max_tokens) <= threshold:
+                    break
+
+                if recalled_memories:
+                    recalled_memories.pop()
+                    _refresh_recall_result()
+                    messages = await _build_request_messages()
+                    continue
+
+                history_changed = await self._truncate_message_history(
+                    chat_log,
+                    _RequestTokenUsage(
+                        prompt_tokens=estimated_prompt_tokens,
+                        total_tokens=estimated_prompt_tokens + int(max_tokens),
+                    ),
+                    preserve_current_turn=True,
+                    recent_turns_override=recent_turns_override,
+                    language=language,
+                )
+                intra_turn_changed = False
+                if not history_changed:
+                    intra_turn_changed = await self._reduce_intra_turn_history(
+                        chat_log,
+                        _RequestTokenUsage(
+                            prompt_tokens=estimated_prompt_tokens,
+                            total_tokens=estimated_prompt_tokens + int(max_tokens),
+                        ),
+                        language,
+                    )
+                    history_changed = intra_turn_changed
+                if history_changed:
+                    if retrieval_enabled and not intra_turn_changed:
+                        (
+                            recalled_memories,
+                            close_recalled_memories,
+                        ) = await self._async_recall_embedding_memories(chat_log)
+                        _refresh_recall_result()
+                    messages = await _build_request_messages()
+                    recent_turns_override = max(0, recent_turns_override - 1)
+                    continue
+
+                raise HomeAssistantError(
+                    "The current conversation turn and request context exceed the "
+                    "configured context threshold"
+                )
 
             if _messages_contain_media(messages):
                 _LOGGER.info(
@@ -892,7 +1124,8 @@ class ExtendedOpenAIBaseLLMEntity(Entity):
             pending_tool_calls: list[llm.ToolInput] = []
 
             async for content in chat_log.async_add_delta_content_stream(
-                self.entity_id, self._transform_stream(chat_log, stream)
+                self.entity_id,
+                self._transform_stream(chat_log, stream, token_usage),
             ):
                 if (
                     isinstance(content, conversation.AssistantContent)
@@ -920,6 +1153,7 @@ class ExtendedOpenAIBaseLLMEntity(Entity):
                 tool_result_content, media_parts = await self._execute_function_tool(
                     function_tool,
                     tool_input,
+                    chat_log,
                     llm_context,
                     exposed_entities,
                 )
@@ -928,32 +1162,25 @@ class ExtendedOpenAIBaseLLMEntity(Entity):
                 if media_parts:
                     tool_media_parts[tool_input.id] = media_parts
 
-            # Update messages for next iteration
-            converted_messages = _convert_content_to_param(
-                chat_log.content,
-                shorten_tool_call_id,
-                attachment_parts,
-                tool_media_parts,
-            )
-            if permanent_tools_placement is None and default_prompt_placement is None:
-                messages = [*mcp_context_messages, *converted_messages]
-            else:
-                _place_mcp_agent_context(
-                    converted_messages,
-                    mcp_context,
-                    permanent_tools_placement or DEFAULT_MCP_PERMANENT_TOOLS_PLACEMENT,
-                    default_prompt_placement or DEFAULT_MCP_DEFAULT_PROMPT_PLACEMENT,
-                )
-                messages = converted_messages
+            # Update messages for the next tool-call iteration.
+            messages = await _build_request_messages()
 
             # Check if we need to continue (if there are pending tool results)
             if not chat_log.unresponded_tool_results:
                 break
 
+        if token_usage.total_tokens > options.get(
+            CONF_CONTEXT_THRESHOLD, DEFAULT_CONTEXT_THRESHOLD
+        ):
+            await self._truncate_message_history(
+                chat_log, token_usage, language=language
+            )
+
     async def _transform_stream(
         self,
         chat_log: conversation.ChatLog,
         result: AsyncStream[ChatCompletionChunk],
+        token_usage: _RequestTokenUsage | None = None,
     ) -> AsyncGenerator[
         conversation.AssistantContentDeltaDict | conversation.ToolResultContentDeltaDict
     ]:
@@ -978,6 +1205,11 @@ class ExtendedOpenAIBaseLLMEntity(Entity):
             if not chunk.choices:
                 # Track usage from final chunk if available
                 if chunk.usage:
+                    if token_usage is not None:
+                        token_usage.update(
+                            chunk.usage.prompt_tokens,
+                            chunk.usage.total_tokens,
+                        )
                     chat_log.async_trace(
                         {
                             "stats": {
@@ -986,10 +1218,6 @@ class ExtendedOpenAIBaseLLMEntity(Entity):
                             }
                         }
                     )
-                    if chunk.usage.total_tokens > self.subentry.data.get(
-                        CONF_CONTEXT_THRESHOLD, DEFAULT_CONTEXT_THRESHOLD
-                    ):
-                        await self._truncate_message_history(chat_log)
                 continue
 
             choice = chunk.choices[0]
@@ -1079,6 +1307,7 @@ class ExtendedOpenAIBaseLLMEntity(Entity):
         self,
         function_tool: dict[str, Any],
         tool_input: llm.ToolInput,
+        chat_log: conversation.ChatLog,
         llm_context: llm.LLMContext | None,
         exposed_entities: list[dict[str, Any]],
     ) -> tuple[
@@ -1091,9 +1320,18 @@ class ExtendedOpenAIBaseLLMEntity(Entity):
         """Execute a custom function."""
         arguments: dict[str, Any] = tool_input.tool_args
         function_config = function_tool["function"]
+        if function_config["type"] in CONTEXT_MANAGEMENT_FUNCTION_NAMES:
+            function_config = {
+                **function_config,
+                "conversation_id": chat_log.conversation_id,
+            }
         function = get_function(function_config["type"])
 
-        if self.should_run_in_background(arguments):
+        if function_config[
+            "type"
+        ] not in CONTEXT_MANAGEMENT_FUNCTION_NAMES and self.should_run_in_background(
+            arguments
+        ):
             # create a delayed function and execute in background
             function_config = self.get_delayed_function_config(
                 function_config, arguments
@@ -1119,7 +1357,7 @@ class ExtendedOpenAIBaseLLMEntity(Entity):
             ChatCompletionContentPartImageParam
             | ChatCompletionContentPartInputAudioParam
         ] = []
-        if function_config["type"] == "mcp":
+        if function_config["type"] == MCP_FUNCTION_NAME:
             result, media_parts = _extract_mcp_media_content(
                 result,
                 self.entry.data.get(CONF_MCP_MEDIA_TYPES, DEFAULT_MCP_MEDIA_TYPES),
@@ -1130,7 +1368,13 @@ class ExtendedOpenAIBaseLLMEntity(Entity):
                 agent_id=self.entity_id,
                 tool_call_id=tool_input.id,
                 tool_name=tool_input.tool_name,
-                data={"result": str(result)},
+                data={
+                    "result": (
+                        result
+                        if function_config["type"] in CONTEXT_MANAGEMENT_FUNCTION_NAMES
+                        else str(result)
+                    )
+                },
             ),
             media_parts,
         )
@@ -1154,24 +1398,3 @@ class ExtendedOpenAIBaseLLMEntity(Entity):
                 function_config,
             ],
         }
-
-    async def _truncate_message_history(self, chat_log: conversation.ChatLog) -> None:
-        """Truncate message history based on strategy."""
-        options = self.subentry.data
-        strategy = options.get(
-            CONF_CONTEXT_TRUNCATE_STRATEGY, DEFAULT_CONTEXT_TRUNCATE_STRATEGY
-        )
-
-        if strategy == "clear":
-            # Keep only system prompt and last user message
-            # This is handled by refreshing the LLM data
-            _LOGGER.info("Context threshold exceeded, conversation history cleared")
-            last_user_message_index = None
-            messages = chat_log.content
-            for i in reversed(range(len(messages))):
-                if isinstance(messages[i], conversation.UserContent):
-                    last_user_message_index = i
-                    break
-
-            if last_user_message_index is not None:
-                del messages[1:last_user_message_index]

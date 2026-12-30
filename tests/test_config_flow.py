@@ -10,6 +10,7 @@ follow-up (see issue #7) rather than attempted here with a mocked hass that
 doesn't behave like the real flow manager.
 """
 
+from types import SimpleNamespace
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -29,13 +30,38 @@ from custom_components.extended_openai_conversation.config_flow import (
     ExtendedOpenAISubentryFlowHandler,
     _mcp_failure_reason,
     _mcp_server_options,
+    _RerankerConnectionError,
+    validate_embeddings_input,
     validate_input,
+    validate_reranker_input,
 )
 from custom_components.extended_openai_conversation.const import (
     CONF_API_PROVIDER,
     CONF_BASE_URL,
     CONF_CHAT_MODEL,
+    CONF_CLEAR_EMBEDDING_HISTORY,
+    CONF_CLEAR_INTRA_TURN_EMBEDDINGS,
+    CONF_CONTEXT_COMPACTION_INTRA_TURN,
+    CONF_CONTEXT_COMPACTION_PROMPT,
+    CONF_CONTEXT_COMPACTION_RECENT_TURNS,
+    CONF_CONTEXT_COMPACTION_TARGET,
+    CONF_CONTEXT_KEYWORD_RECALL_MAX_TOKENS,
+    CONF_CONTEXT_RECALL_CLOSE_MATCH_TOLERANCE,
+    CONF_CONTEXT_RECALL_MAX_RESULTS,
+    CONF_CONTEXT_RECALL_MAX_TOKENS,
+    CONF_CONTEXT_RECALL_RERANK,
+    CONF_CONTEXT_RECALL_RERANK_MAX_CANDIDATE_TOKENS,
+    CONF_CONTEXT_RECALL_RERANK_MIN_SCORE,
+    CONF_CONTEXT_RECALL_SNAPSHOT_TTL_TIME,
+    CONF_CONTEXT_RECALL_SNAPSHOT_TTL_TURNS,
+    CONF_CONTEXT_THRESHOLD,
+    CONF_CONTEXT_TRUNCATE_STRATEGY,
+    CONF_EMBEDDING_CHUNK_SIZE,
+    CONF_EMBEDDING_HISTORY_RETENTION,
+    CONF_EMBEDDINGS,
+    CONF_EMBEDDINGS_MODEL,
     CONF_FUNCTION_TOOLS,
+    CONF_MAX_TOKENS,
     CONF_MCP_AUTO_ADD_DEFAULT_PROMPT,
     CONF_MCP_AUTO_ADD_PERMANENT_TOOLS,
     CONF_MCP_DEFAULT_PROMPT_PLACEMENT,
@@ -45,18 +71,46 @@ from custom_components.extended_openai_conversation.const import (
     CONF_MCP_PERMANENT_TOOLS_PLACEMENT,
     CONF_MCP_SERVERS,
     CONF_PROMPT,
+    CONF_RERANKER,
+    CONF_RERANKER_MODEL,
+    CONF_RERANKER_URL,
     CONF_SERVICE_TYPE,
     CONF_SKILLS,
     CONF_SKIP_AUTHENTICATION,
+    CONTEXT_PRESERVATION_METHOD_COMPACT,
+    CONTEXT_PRESERVATION_METHOD_EMBEDDINGS,
+    CONTEXT_PRESERVATION_METHOD_KEYWORD,
     DEFAULT_CONF_BASE_URL,
+    DEFAULT_CONTEXT_COMPACTION_INTRA_TURN,
+    DEFAULT_CONTEXT_COMPACTION_PROMPT,
+    DEFAULT_CONTEXT_COMPACTION_RECENT_TURNS,
+    DEFAULT_CONTEXT_COMPACTION_TARGET,
+    DEFAULT_CONTEXT_KEYWORD_RECALL_MAX_TOKENS,
+    DEFAULT_CONTEXT_RECALL_CLOSE_MATCH_TOLERANCE,
+    DEFAULT_CONTEXT_RECALL_MAX_RESULTS,
+    DEFAULT_CONTEXT_RECALL_MAX_TOKENS,
+    DEFAULT_CONTEXT_RECALL_RERANK,
+    DEFAULT_CONTEXT_RECALL_RERANK_MAX_CANDIDATE_TOKENS,
+    DEFAULT_CONTEXT_RECALL_RERANK_MIN_SCORE,
+    DEFAULT_CONTEXT_RECALL_SNAPSHOT_TTL_TIME,
+    DEFAULT_CONTEXT_RECALL_SNAPSHOT_TTL_TURNS,
+    DEFAULT_EMBEDDING_CHUNK_SIZE,
+    DEFAULT_EMBEDDING_HISTORY_RETENTION,
+    DEFAULT_EMBEDDINGS_MODEL,
     DEFAULT_MCP_MEDIA_TYPES,
     DOMAIN,
     MCP_CONTEXT_PLACEMENTS,
     MCP_MEDIA_TYPES,
     MCP_OAUTH_ACTION_PROCEED,
     MCP_OAUTH_ACTION_RETURN,
+    MIN_CONTEXT_RECALL_MAX_TOKENS,
     SERVICE_TYPE_AI_ENDPOINT,
     SERVICE_TYPE_MCP,
+)
+from custom_components.extended_openai_conversation.context_management import (
+    EmbeddingMemoryCounts,
+    EmbeddingMemoryStore,
+    normalize_embedding_history_retention,
 )
 from custom_components.extended_openai_conversation.mcp_client import (
     MCPAuthenticationError,
@@ -86,11 +140,16 @@ from custom_components.extended_openai_conversation.mcp_client.mcp_const import 
     CONF_MCP_TOOL_NAME_PATTERN,
     CONF_MCP_USE_OAUTH,
 )
+from custom_components.extended_openai_conversation.runtime import OpenAIServiceRuntime
 from homeassistant.config_entries import ConfigEntryState
 from homeassistant.const import CONF_API_KEY, CONF_NAME, CONF_TOKEN
 from homeassistant.data_entry_flow import FlowResultType
 from homeassistant.exceptions import HomeAssistantError
-from homeassistant.helpers.selector import SelectOptionDict
+from homeassistant.helpers.selector import (
+    BooleanSelector,
+    SelectOptionDict,
+    TextSelector,
+)
 
 
 def _schema_keys(schema: dict) -> set[str]:
@@ -152,9 +211,7 @@ def _mcp_discovery(*tools: MCPTool) -> MCPDiscoveryResult:
     )
 
 
-def _mcp_form_values(
-    config: MCPServerConfig, **overrides: Any
-) -> dict[str, Any]:
+def _mcp_form_values(config: MCPServerConfig, **overrides: Any) -> dict[str, Any]:
     """Return a complete MCP server-form submission."""
     return {
         "name": config.name,
@@ -398,8 +455,8 @@ async def test_service_menu_exposes_filtering_without_connecting(hass):
     }
 
 
-async def test_ai_endpoint_menu_only_offers_edit_and_save(hass):
-    """A configured AI endpoint can be edited or saved without review."""
+async def test_ai_endpoint_menu_offers_optional_embeddings_and_save(hass):
+    """A configured AI endpoint exposes embeddings without requiring it."""
     flow = _config_flow(hass)
     flow._selected_service_type = SERVICE_TYPE_AI_ENDPOINT
     flow._ai_endpoint_data = {
@@ -414,8 +471,314 @@ async def test_ai_endpoint_menu_only_offers_edit_and_save(hass):
 
     assert flow.async_show_menu.call_args.kwargs["menu_options"] == [
         "ai_endpoint",
+        "embeddings_endpoint",
         "service_save",
     ]
+
+
+async def test_ai_endpoint_menu_offers_reranker_after_embeddings(hass):
+    """A reranker can only be configured after an embeddings endpoint."""
+    flow = _config_flow(hass)
+    flow._selected_service_type = SERVICE_TYPE_AI_ENDPOINT
+    flow._ai_endpoint_data = {
+        CONF_API_KEY: "chat-key",
+        CONF_SERVICE_TYPE: SERVICE_TYPE_AI_ENDPOINT,
+    }
+    flow._embeddings_endpoint_data = {
+        CONF_API_KEY: "embedding-key",
+        CONF_EMBEDDINGS_MODEL: "embed-model",
+    }
+    flow.async_show_menu = MagicMock(return_value={"type": "menu"})
+
+    await flow.async_step_service_menu()
+
+    assert flow.async_show_menu.call_args.kwargs["menu_options"] == [
+        "ai_endpoint",
+        "embeddings_endpoint",
+        "reranker_endpoint",
+        "service_save",
+    ]
+
+
+async def test_embeddings_endpoint_validates_and_is_saved_nested(hass):
+    """A validated embeddings endpoint is nested in the AI service config."""
+    flow = _config_flow(hass)
+    flow._selected_service_type = SERVICE_TYPE_AI_ENDPOINT
+    flow._ai_endpoint_data = {
+        "name": "Local AI",
+        CONF_API_KEY: "chat-key",
+        CONF_SERVICE_TYPE: SERVICE_TYPE_AI_ENDPOINT,
+    }
+    flow.async_step_service_menu = AsyncMock(return_value={"type": "menu"})
+    embeddings_input = {
+        CONF_API_KEY: "embedding-key",
+        CONF_BASE_URL: "https://embeddings.example.com/v1",
+        CONF_EMBEDDINGS_MODEL: "embed-model",
+        CONF_CLEAR_EMBEDDING_HISTORY: True,
+        CONF_CLEAR_INTRA_TURN_EMBEDDINGS: True,
+    }
+
+    with patch(
+        "custom_components.extended_openai_conversation.config_flow."
+        "validate_embeddings_input",
+        new=AsyncMock(),
+    ):
+        result = await flow.async_step_embeddings_endpoint(embeddings_input)
+
+    assert result == {"type": "menu"}
+    assert flow._embeddings_connection_status is True
+    assert flow._clear_embedding_history_requested is True
+    assert flow._clear_intra_turn_embeddings_requested is True
+    assert flow._service_configuration() == {
+        **flow._ai_endpoint_data,
+        CONF_EMBEDDINGS: {
+            CONF_API_KEY: "embedding-key",
+            CONF_BASE_URL: "https://embeddings.example.com/v1",
+            CONF_EMBEDDINGS_MODEL: "embed-model",
+        },
+    }
+    assert (
+        CONF_CLEAR_EMBEDDING_HISTORY
+        not in flow._service_configuration()[CONF_EMBEDDINGS]
+    )
+    assert (
+        CONF_CLEAR_INTRA_TURN_EMBEDDINGS
+        not in flow._service_configuration()[CONF_EMBEDDINGS]
+    )
+
+
+async def test_reranker_endpoint_validates_and_is_saved_nested(hass):
+    """A validated reranker endpoint is nested in the AI service config."""
+    flow = _config_flow(hass)
+    flow._selected_service_type = SERVICE_TYPE_AI_ENDPOINT
+    flow._ai_endpoint_data = {
+        CONF_API_KEY: "chat-key",
+        CONF_SERVICE_TYPE: SERVICE_TYPE_AI_ENDPOINT,
+    }
+    flow._embeddings_endpoint_data = {
+        CONF_API_KEY: "embedding-key",
+        CONF_EMBEDDINGS_MODEL: "embed-model",
+    }
+    flow.async_step_service_menu = AsyncMock(return_value={"type": "menu"})
+    reranker_input = {
+        CONF_API_KEY: "reranker-key",
+        CONF_RERANKER_URL: "https://reranker.example.com/v2/rerank",
+        CONF_RERANKER_MODEL: "reranker-model",
+    }
+
+    with patch(
+        "custom_components.extended_openai_conversation.config_flow."
+        "validate_reranker_input",
+        new=AsyncMock(),
+    ):
+        result = await flow.async_step_reranker_endpoint(reranker_input)
+
+    assert result == {"type": "menu"}
+    assert flow._reranker_connection_status is True
+    assert flow._service_configuration()[CONF_RERANKER] == reranker_input
+
+
+async def test_reranker_failure_preserves_last_known_good_config(hass):
+    """A failed reranker edit retains the previously validated endpoint."""
+    flow = _config_flow(hass)
+    flow._selected_service_type = SERVICE_TYPE_AI_ENDPOINT
+    flow._embeddings_endpoint_data = {
+        CONF_API_KEY: "embedding-key",
+        CONF_EMBEDDINGS_MODEL: "embed-model",
+    }
+    known_good = {
+        CONF_API_KEY: "old-key",
+        CONF_RERANKER_MODEL: "old-model",
+    }
+    flow._reranker_endpoint_data = dict(known_good)
+    flow.async_step_service_menu = AsyncMock(return_value={"type": "menu"})
+
+    with patch(
+        "custom_components.extended_openai_conversation.config_flow."
+        "validate_reranker_input",
+        new=AsyncMock(side_effect=_RerankerConnectionError("connection failed")),
+    ):
+        await flow.async_step_reranker_endpoint(
+            {
+                CONF_API_KEY: "new-key",
+                CONF_RERANKER_URL: "https://missing.example.com/custom/rerank",
+                CONF_RERANKER_MODEL: "new-model",
+            }
+        )
+
+    assert flow._reranker_endpoint_data == known_good
+    assert flow._reranker_connection_status is False
+    assert flow._reranker_error_reason == "cannot_connect"
+    assert flow._reranker_endpoint_draft == {
+        CONF_API_KEY: "new-key",
+        CONF_RERANKER_URL: "https://missing.example.com/custom/rerank",
+        CONF_RERANKER_MODEL: "new-model",
+    }
+
+
+async def test_reconfigure_save_performs_requested_embedding_history_wipe(hass):
+    """The transient wipe option clears only the reconfigured endpoint."""
+    flow = _config_flow(hass)
+    flow._selected_service_type = SERVICE_TYPE_AI_ENDPOINT
+    flow._ai_endpoint_data = {
+        "name": "Local AI",
+        CONF_API_KEY: "chat-key",
+        CONF_SERVICE_TYPE: SERVICE_TYPE_AI_ENDPOINT,
+    }
+    flow._embeddings_endpoint_data = {
+        CONF_API_KEY: "embedding-key",
+        CONF_EMBEDDINGS_MODEL: "embed-model",
+    }
+    flow._clear_embedding_history_requested = True
+    flow._clear_intra_turn_embeddings_requested = True
+    entry = MagicMock(entry_id="endpoint-1")
+    flow._reconfigure_entry = entry
+    flow.async_update_reload_and_abort = MagicMock(return_value={"type": "abort"})
+
+    with (
+        patch.object(
+            EmbeddingMemoryStore, "async_clear_persistent", new=AsyncMock()
+        ) as clear_endpoint,
+        patch.object(
+            EmbeddingMemoryStore, "async_clear_temporary", new=AsyncMock()
+        ) as clear_temporary,
+    ):
+        result = await flow.async_step_service_save()
+
+    assert result == {"type": "abort"}
+    clear_endpoint.assert_awaited_once_with()
+    clear_temporary.assert_awaited_once_with()
+    assert flow._clear_embedding_history_requested is False
+    assert flow._clear_intra_turn_embeddings_requested is False
+
+
+async def test_embeddings_failure_preserves_last_known_good_config(hass):
+    """A failed recheck reports the error without discarding saved settings."""
+    flow = _config_flow(hass)
+    flow._selected_service_type = SERVICE_TYPE_AI_ENDPOINT
+    flow._ai_endpoint_data = {
+        CONF_API_KEY: "chat-key",
+        CONF_SERVICE_TYPE: SERVICE_TYPE_AI_ENDPOINT,
+    }
+    known_good = {
+        CONF_API_KEY: "old-key",
+        CONF_EMBEDDINGS_MODEL: "old-model",
+    }
+    flow._embeddings_endpoint_data = dict(known_good)
+    flow.async_step_service_menu = AsyncMock(return_value={"type": "menu"})
+
+    with patch(
+        "custom_components.extended_openai_conversation.config_flow."
+        "validate_embeddings_input",
+        new=AsyncMock(
+            side_effect=APIConnectionError(
+                request=httpx.Request(
+                    "POST", "https://missing.example.com/v1/embeddings"
+                )
+            )
+        ),
+    ):
+        await flow.async_step_embeddings_endpoint(
+            {
+                CONF_API_KEY: "new-key",
+                CONF_BASE_URL: "https://missing.example.com/v1",
+                CONF_EMBEDDINGS_MODEL: "new-model",
+            }
+        )
+
+    assert flow._embeddings_endpoint_data == known_good
+    assert flow._embeddings_connection_status is False
+    assert flow._embeddings_error_reason == "cannot_connect"
+    assert flow._embeddings_endpoint_draft == {
+        CONF_API_KEY: "new-key",
+        CONF_BASE_URL: "https://missing.example.com/v1",
+        CONF_EMBEDDINGS_MODEL: "new-model",
+    }
+
+
+async def test_embeddings_form_never_rechecks_clear_history(hass):
+    """The destructive clear-history choice is always transient and opt-in."""
+    flow = _config_flow(hass)
+    flow._embeddings_endpoint_data = {
+        CONF_API_KEY: "embedding-key",
+        CONF_EMBEDDINGS_MODEL: "embed-model",
+    }
+    flow._clear_embedding_history_requested = True
+    flow.async_show_form = MagicMock(return_value={"type": "form"})
+
+    await flow.async_step_embeddings_endpoint()
+
+    schema = flow.async_show_form.call_args.kwargs["data_schema"]
+    clear_key = next(
+        key
+        for key in schema.schema
+        if getattr(key, "schema", key) == CONF_CLEAR_EMBEDDING_HISTORY
+    )
+    assert clear_key.default() is False
+    clear_temporary_key = next(
+        key
+        for key in schema.schema
+        if getattr(key, "schema", key) == CONF_CLEAR_INTRA_TURN_EMBEDDINGS
+    )
+    assert clear_temporary_key.default() is False
+    assert flow.async_show_form.call_args.kwargs["description_placeholders"] == {
+        "stored_memory_count": "0",
+        "temporary_memory_count": "0",
+    }
+    assert not any(
+        getattr(key, "schema", key) == CONF_EMBEDDING_CHUNK_SIZE
+        for key in schema.schema
+    )
+
+
+async def test_reconfigure_extracts_and_revalidates_embeddings_config(hass):
+    """Reconfiguration keeps embeddings separate from the chat endpoint."""
+    flow = _config_flow(hass)
+    entry = MagicMock()
+    entry.data = {
+        "name": "Local AI",
+        CONF_API_KEY: "chat-key",
+        CONF_SERVICE_TYPE: SERVICE_TYPE_AI_ENDPOINT,
+        CONF_EMBEDDINGS: {
+            CONF_API_KEY: "embedding-key",
+            CONF_EMBEDDINGS_MODEL: "embed-model",
+        },
+        CONF_RERANKER: {
+            CONF_API_KEY: "reranker-key",
+            CONF_RERANKER_URL: "https://reranker.example.com/v2/rerank",
+            CONF_RERANKER_MODEL: "reranker-model",
+        },
+    }
+    flow._get_reconfigure_entry = MagicMock(return_value=entry)
+    flow.async_step_service_menu = AsyncMock(return_value={"type": "menu"})
+
+    with (
+        patch(
+            "custom_components.extended_openai_conversation.config_flow.validate_input",
+            new=AsyncMock(),
+        ) as validate_chat,
+        patch(
+            "custom_components.extended_openai_conversation.config_flow."
+            "validate_embeddings_input",
+            new=AsyncMock(),
+        ) as validate_embeddings,
+        patch(
+            "custom_components.extended_openai_conversation.config_flow."
+            "validate_reranker_input",
+            new=AsyncMock(),
+        ) as validate_reranker,
+    ):
+        result = await flow.async_step_reconfigure()
+
+    assert result == {"type": "menu"}
+    assert CONF_EMBEDDINGS not in flow._ai_endpoint_data
+    assert flow._embeddings_endpoint_data == entry.data[CONF_EMBEDDINGS]
+    assert flow._reranker_endpoint_data == entry.data[CONF_RERANKER]
+    validate_chat.assert_awaited_once_with(hass, flow._ai_endpoint_data)
+    validate_embeddings.assert_awaited_once_with(hass, entry.data[CONF_EMBEDDINGS])
+    validate_reranker.assert_awaited_once_with(hass, entry.data[CONF_RERANKER])
+    assert flow._embeddings_connection_status is True
+    assert flow._reranker_connection_status is True
 
 
 async def test_service_menu_status_lines_only_include_relevant_rows(hass):
@@ -432,8 +795,14 @@ async def test_service_menu_status_lines_only_include_relevant_rows(hass):
         f"component.{DOMAIN}.config.step.service_menu_filters.description": (
             "Filters configured: {status}"
         ),
+        f"component.{DOMAIN}.config.step.service_menu_embeddings.description": (
+            "Embeddings connection succeeded: {status}"
+        ),
         f"component.{DOMAIN}.config.step.service_menu_error.description": (
             "**Last error: {error}**"
+        ),
+        f"component.{DOMAIN}.config.step.service_menu_embeddings_error.description": (
+            "**Embeddings error: {error}**"
         ),
         f"component.{DOMAIN}.config.error.cannot_connect": "Failed to connect",
     }
@@ -455,6 +824,15 @@ async def test_service_menu_status_lines_only_include_relevant_rows(hass):
             connection_status=False,
             oauth_status=None,
             filters_status=None,
+            embeddings_status=False,
+        )
+        flow._embeddings_error_reason = "cannot_connect"
+        failed_embeddings_lines = await flow._async_service_menu_status_lines(
+            is_mcp=False,
+            connection_status=True,
+            oauth_status=None,
+            filters_status=None,
+            embeddings_status=False,
         )
         flow._mcp_error_reason = MCP_ERROR_CANNOT_CONNECT
         mcp_lines = await flow._async_service_menu_status_lines(
@@ -466,7 +844,9 @@ async def test_service_menu_status_lines_only_include_relevant_rows(hass):
 
     assert ai_lines == "Connection succeeded: ✅"
     assert "Connection succeeded: ❌" in failed_ai_lines
+    assert "Embeddings connection succeeded: ❌" in failed_ai_lines
     assert "**Last error: Failed to connect**" in failed_ai_lines
+    assert "**Embeddings error: Failed to connect**" in failed_embeddings_lines
     assert "OAuth completed" not in mcp_lines
     assert "Filters configured: ✅" in mcp_lines
     assert "**Last error: Failed to connect**" in mcp_lines
@@ -914,9 +1294,7 @@ async def test_reconfigure_menu_only_offers_current_service_actions(hass):
 async def test_reconfigure_restores_discovery_with_refreshable_oauth(hass):
     """Reconfigure refreshes OAuth and restores the requested tool catalogue."""
     flow = _config_flow(hass)
-    config = MCPServiceConfig(
-        server=_mcp_server_config(use_oauth=True)
-    )
+    config = MCPServiceConfig(server=_mcp_server_config(use_oauth=True))
     old_token = {
         "access_token": "expired-token",
         "refresh_token": "refresh-token",
@@ -1006,9 +1384,7 @@ async def test_reconfigure_save_preserves_token_refreshed_after_connection_check
     entry.title = "Vault MCP"
     entry.data = {CONF_TOKEN: refreshed_token}
     flow._reconfigure_entry = entry
-    flow.async_update_reload_and_abort = MagicMock(
-        return_value={"type": "abort"}
-    )
+    flow.async_update_reload_and_abort = MagicMock(return_value={"type": "abort"})
 
     result = await flow.async_step_service_save()
 
@@ -1095,9 +1471,7 @@ async def test_mcp_connection_edit_preserves_policy_while_discovery_is_stale(
         "MCPClientConfigFlow.discover",
         new=AsyncMock(side_effect=RuntimeError("discovery failed")),
     ):
-        await flow.async_step_mcp(
-            _mcp_form_values(flow._mcp_config, **changed_value)
-        )
+        await flow.async_step_mcp(_mcp_form_values(flow._mcp_config, **changed_value))
 
     assert flow._mcp_discovery is None
     assert flow._mcp_discovery_status is False
@@ -1105,13 +1479,11 @@ async def test_mcp_connection_edit_preserves_policy_while_discovery_is_stale(
     assert flow._mcp_options[CONF_MCP_TOOL_NAME_PATTERN] == ".*delete.*"
     assert flow._mcp_service_config is not None
     if expected_value == "headers":
-        assert flow._mcp_service_config.server.headers == changed_value[
-            CONF_MCP_HEADERS
-        ]
+        assert (
+            flow._mcp_service_config.server.headers == changed_value[CONF_MCP_HEADERS]
+        )
     else:
-        assert flow._mcp_service_config.server.url == changed_value[
-            CONF_MCP_SERVER_URL
-        ]
+        assert flow._mcp_service_config.server.url == changed_value[CONF_MCP_SERVER_URL]
 
 
 async def test_successful_rediscovery_prunes_only_missing_tool_selections(hass):
@@ -1574,6 +1946,118 @@ async def test_validate_input_calls_get_authenticated_client(hass):
     )
 
 
+async def test_validate_input_passes_follow_redirects(hass):
+    """Endpoint validation uses the configured redirect setting."""
+    with patch(
+        "custom_components.extended_openai_conversation.config_flow.get_authenticated_client",
+        new=AsyncMock(),
+    ) as mock_get_client:
+        await validate_input(hass, {CONF_API_KEY: "sk-test", "follow_redirects": True})
+    assert mock_get_client.call_args.kwargs["follow_redirects"] is True
+
+
+async def test_validate_embeddings_input_makes_real_embedding_request(hass):
+    """Embeddings validation checks the configured model, not the models list."""
+    client = MagicMock()
+    client.embeddings.create = AsyncMock(
+        return_value=SimpleNamespace(data=[SimpleNamespace(embedding=[0.25, -0.5])])
+    )
+    data = {
+        CONF_API_KEY: "embedding-key",
+        CONF_BASE_URL: "https://embeddings.example.com/v1",
+        CONF_EMBEDDINGS_MODEL: "  embed-model  ",
+    }
+
+    with patch(
+        "custom_components.extended_openai_conversation.config_flow."
+        "get_authenticated_client",
+        new=AsyncMock(return_value=client),
+    ) as get_client:
+        await validate_embeddings_input(hass, data)
+
+    get_client.assert_awaited_once_with(
+        hass=hass,
+        api_key="embedding-key",
+        base_url="https://embeddings.example.com/v1",
+        api_version=None,
+        organization=None,
+        api_provider=None,
+        skip_authentication=True,
+    )
+    client.embeddings.create.assert_awaited_once_with(
+        model="embed-model",
+        input="EOAIC2 embedding connection test",
+    )
+    assert data[CONF_EMBEDDINGS_MODEL] == "embed-model"
+    assert CONF_EMBEDDING_CHUNK_SIZE not in data
+
+
+async def test_validate_embeddings_input_rejects_empty_vector(hass):
+    """A nominal response without vector data is not accepted."""
+    client = MagicMock()
+    client.embeddings.create = AsyncMock(
+        return_value=SimpleNamespace(data=[SimpleNamespace(embedding=[])])
+    )
+
+    with (
+        patch(
+            "custom_components.extended_openai_conversation.config_flow."
+            "get_authenticated_client",
+            new=AsyncMock(return_value=client),
+        ),
+        pytest.raises(HomeAssistantError, match="returned no vector"),
+    ):
+        await validate_embeddings_input(
+            hass,
+            {
+                CONF_API_KEY: "embedding-key",
+                CONF_EMBEDDINGS_MODEL: DEFAULT_EMBEDDINGS_MODEL,
+            },
+        )
+
+
+async def test_validate_reranker_input_makes_real_rerank_request(hass):
+    """Reranker validation posts to the complete configured endpoint URL."""
+    data = {
+        CONF_API_KEY: "reranker-key",
+        CONF_RERANKER_URL: "  https://reranker.example.com/custom/rerank  ",
+        CONF_RERANKER_MODEL: "  reranker-model  ",
+    }
+
+    response = MagicMock(status=200)
+    response.json = AsyncMock(
+        return_value={"results": [{"index": 1, "relevance_score": 0.9}]}
+    )
+    request_context = MagicMock()
+    request_context.__aenter__ = AsyncMock(return_value=response)
+    request_context.__aexit__ = AsyncMock(return_value=None)
+    session = MagicMock()
+    session.post.return_value = request_context
+
+    with patch(
+        "custom_components.extended_openai_conversation.config_flow."
+        "async_get_clientsession",
+        return_value=session,
+    ):
+        await validate_reranker_input(hass, data)
+
+    session.post.assert_called_once_with(
+        "https://reranker.example.com/custom/rerank",
+        headers={"Authorization": "Bearer reranker-key"},
+        json={
+            "model": "reranker-model",
+            "query": "EOAIC2 reranker connection test",
+            "documents": [
+                "Unrelated content",
+                "EOAIC2 reranker connection test",
+            ],
+            "top_n": 2,
+        },
+    )
+    assert data[CONF_RERANKER_URL] == ("https://reranker.example.com/custom/rerank")
+    assert data[CONF_RERANKER_MODEL] == "reranker-model"
+
+
 async def test_validate_input_probes_connection_when_authentication_is_skipped(hass):
     """The config flow still probes an endpoint when client auth checking is skipped."""
     client = MagicMock()
@@ -1649,9 +2133,7 @@ async def test_ai_endpoint_http_error_does_not_report_success(hass):
         )
 
     assert flow._ai_endpoint_data is None
-    assert flow.async_show_form.call_args.kwargs["errors"] == {
-        "base": "cannot_connect"
-    }
+    assert flow.async_show_form.call_args.kwargs["errors"] == {"base": "cannot_connect"}
 
 
 async def test_ai_endpoint_authentication_error_is_reported(hass):
@@ -1684,6 +2166,7 @@ async def test_ai_endpoint_authentication_error_is_reported(hass):
     assert flow._ai_error_reason == "invalid_auth"
     assert flow.async_show_menu.call_args.kwargs["menu_options"] == [
         "ai_endpoint",
+        "embeddings_endpoint",
         "service_save",
     ]
 
@@ -1716,9 +2199,7 @@ async def test_authentication_error_blocks_when_skip_is_disabled(hass):
         )
 
     assert flow._ai_endpoint_data is None
-    assert flow.async_show_form.call_args.kwargs["errors"] == {
-        "base": "invalid_auth"
-    }
+    assert flow.async_show_form.call_args.kwargs["errors"] == {"base": "invalid_auth"}
 
 
 async def test_skip_authentication_allows_saving_unreachable_endpoint(hass):
@@ -1731,9 +2212,7 @@ async def test_skip_authentication_allows_saving_unreachable_endpoint(hass):
         "custom_components.extended_openai_conversation.config_flow.validate_input",
         new=AsyncMock(
             side_effect=APIConnectionError(
-                request=httpx.Request(
-                    "GET", "https://missing.example.com/v1/models"
-                )
+                request=httpx.Request("GET", "https://missing.example.com/v1/models")
             )
         ),
     ):
@@ -1776,6 +2255,22 @@ def test_openai_config_option_schema_includes_core_options():
     assert CONF_MCP_SERVERS in keys
     assert CONF_MCP_AUTO_ADD_DEFAULT_PROMPT in keys
     assert CONF_MCP_AUTO_ADD_PERMANENT_TOOLS in keys
+    assert CONF_CONTEXT_THRESHOLD in keys
+    assert CONF_CONTEXT_TRUNCATE_STRATEGY in keys
+
+    strategy_key = next(
+        key
+        for key in schema
+        if getattr(key, "schema", key) == CONF_CONTEXT_TRUNCATE_STRATEGY
+    )
+    strategy_selector = schema[strategy_key]
+    assert strategy_selector.config["options"] == [
+        CONTEXT_PRESERVATION_METHOD_COMPACT,
+        CONTEXT_PRESERVATION_METHOD_EMBEDDINGS,
+        CONTEXT_PRESERVATION_METHOD_KEYWORD,
+    ]
+    assert strategy_selector.config["multiple"] is True
+    assert strategy_selector.config["translation_key"] == "context_truncate_strategy"
 
     auto_add_key = next(
         key
@@ -1845,9 +2340,7 @@ def test_mcp_server_options_use_stable_ids_and_entry_titles(hass):
     ai_entry.data = {CONF_SERVICE_TYPE: SERVICE_TYPE_AI_ENDPOINT}
     hass.config_entries.async_entries.return_value = [mcp_entry, ai_entry]
 
-    assert _mcp_server_options(hass) == [
-        {"value": "vault", "label": "Vault MCP"}
-    ]
+    assert _mcp_server_options(hass) == [{"value": "vault", "label": "Vault MCP"}]
 
 
 def test_openai_config_option_schema_preserves_existing_mcp_servers():
@@ -1906,7 +2399,1030 @@ async def test_ai_task_schema_includes_mcp_servers(hass):
         assert placement_key.default() == default
         placement_selector = schema[placement_key]
         assert placement_selector.config["options"] == list(MCP_CONTEXT_PLACEMENTS)
-        assert (
-            placement_selector.config["translation_key"]
-            == "mcp_context_placement"
+        assert placement_selector.config["translation_key"] == "mcp_context_placement"
+
+    assert CONF_CONTEXT_THRESHOLD in _schema_keys(schema)
+    strategy_key = next(
+        key
+        for key in schema
+        if getattr(key, "schema", key) == CONF_CONTEXT_TRUNCATE_STRATEGY
+    )
+    strategy_selector = schema[strategy_key]
+    assert strategy_selector.config["options"] == [
+        CONTEXT_PRESERVATION_METHOD_COMPACT,
+        CONTEXT_PRESERVATION_METHOD_KEYWORD,
+    ]
+    assert strategy_selector.config["multiple"] is True
+    assert strategy_selector.config["translation_key"] == "context_truncate_strategy"
+
+
+@pytest.mark.parametrize(
+    "handler_type",
+    [ExtendedOpenAISubentryFlowHandler, ExtendedOpenAIAITaskSubentryFlowHandler],
+)
+async def test_agent_schema_only_offers_retrieval_with_embeddings(hass, handler_type):
+    """Embedding retrieval is unavailable unless the parent endpoint has it."""
+    handler = handler_type()
+    handler.hass = hass
+    handler.context = {"source": "reconfigure"}
+    handler.options = {}
+    if handler_type is ExtendedOpenAISubentryFlowHandler:
+        handler._available_skills = []
+    entry = MagicMock()
+    entry.state = ConfigEntryState.LOADED
+    entry.data = {}
+    handler._get_entry = MagicMock(return_value=entry)
+    handler.async_show_form = MagicMock(return_value={"type": "form"})
+
+    await handler.async_step_init()
+    schema = handler.async_show_form.call_args.kwargs["data_schema"].schema
+    strategy_key = next(
+        key
+        for key in schema
+        if getattr(key, "schema", key) == CONF_CONTEXT_TRUNCATE_STRATEGY
+    )
+    assert schema[strategy_key].config["options"] == [
+        CONTEXT_PRESERVATION_METHOD_COMPACT,
+        CONTEXT_PRESERVATION_METHOD_KEYWORD,
+    ]
+
+    entry.data = {
+        CONF_EMBEDDINGS: {
+            CONF_API_KEY: "embedding-key",
+            CONF_EMBEDDINGS_MODEL: "embed-model",
+        }
+    }
+    await handler.async_step_init()
+    schema = handler.async_show_form.call_args.kwargs["data_schema"].schema
+    strategy_key = next(
+        key
+        for key in schema
+        if getattr(key, "schema", key) == CONF_CONTEXT_TRUNCATE_STRATEGY
+    )
+    assert schema[strategy_key].config["options"] == [
+        CONTEXT_PRESERVATION_METHOD_COMPACT,
+        CONTEXT_PRESERVATION_METHOD_EMBEDDINGS,
+        CONTEXT_PRESERVATION_METHOD_KEYWORD,
+    ]
+
+
+@pytest.mark.parametrize(
+    "handler_type",
+    [ExtendedOpenAISubentryFlowHandler, ExtendedOpenAIAITaskSubentryFlowHandler],
+)
+@pytest.mark.parametrize("methods", [[], [CONTEXT_PRESERVATION_METHOD_COMPACT]])
+async def test_agent_advanced_schema_compaction_options(hass, handler_type, methods):
+    """Both agent types expose compaction options only for compaction."""
+    handler = handler_type()
+    handler.hass = hass
+    handler.context = {"source": "reconfigure"}
+    handler.options = {}
+    handler._temp_data = {
+        CONF_CHAT_MODEL: "gpt-4o-mini",
+        CONF_CONTEXT_TRUNCATE_STRATEGY: methods,
+    }
+    entry = MagicMock()
+    entry.data = {}
+    handler._get_entry = MagicMock(return_value=entry)
+    handler.async_show_form = MagicMock(return_value={"type": "form"})
+
+    await handler.async_step_advanced()
+
+    schema = handler.async_show_form.call_args.kwargs["data_schema"].schema
+    if not methods:
+        assert CONF_CONTEXT_COMPACTION_INTRA_TURN not in _schema_keys(schema)
+        assert CONF_CONTEXT_COMPACTION_TARGET not in _schema_keys(schema)
+        assert CONF_CONTEXT_COMPACTION_RECENT_TURNS not in _schema_keys(schema)
+        assert CONF_CONTEXT_COMPACTION_PROMPT not in _schema_keys(schema)
+        return
+
+    intra_turn_key = next(
+        key
+        for key in schema
+        if getattr(key, "schema", key) == CONF_CONTEXT_COMPACTION_INTRA_TURN
+    )
+    assert intra_turn_key.default() is DEFAULT_CONTEXT_COMPACTION_INTRA_TURN
+    assert isinstance(schema[intra_turn_key], BooleanSelector)
+
+    target_key = next(
+        key
+        for key in schema
+        if getattr(key, "schema", key) == CONF_CONTEXT_COMPACTION_TARGET
+    )
+    assert target_key.default() == DEFAULT_CONTEXT_COMPACTION_TARGET
+    assert schema[target_key].config["min"] == 1
+    assert "max" not in schema[target_key].config
+    assert schema[target_key].config["unit_of_measurement"] == "tokens"
+
+    recent_turns_key = next(
+        key
+        for key in schema
+        if getattr(key, "schema", key) == CONF_CONTEXT_COMPACTION_RECENT_TURNS
+    )
+    assert recent_turns_key.default() == DEFAULT_CONTEXT_COMPACTION_RECENT_TURNS
+    assert schema[recent_turns_key].config["min"] == 0
+    assert schema[recent_turns_key].config["step"] == 1
+
+    prompt_key = next(
+        key
+        for key in schema
+        if getattr(key, "schema", key) == CONF_CONTEXT_COMPACTION_PROMPT
+    )
+    assert prompt_key.default() == DEFAULT_CONTEXT_COMPACTION_PROMPT
+    assert schema[prompt_key].config["multiline"] is True
+
+
+@pytest.mark.parametrize(
+    "handler_type",
+    [ExtendedOpenAISubentryFlowHandler, ExtendedOpenAIAITaskSubentryFlowHandler],
+)
+async def test_agent_advanced_schema_retrieval_retention(hass, handler_type):
+    """Both agent types expose shared retention for embedding retrieval."""
+    handler = handler_type()
+    handler.hass = hass
+    handler.context = {"source": "reconfigure"}
+    handler.options = {
+        CONF_CONTEXT_RECALL_SNAPSHOT_TTL_TURNS: 3,
+        CONF_EMBEDDING_CHUNK_SIZE: 7000,
+    }
+    handler._temp_data = {
+        CONF_CHAT_MODEL: "gpt-4o-mini",
+        CONF_CONTEXT_TRUNCATE_STRATEGY: [CONTEXT_PRESERVATION_METHOD_EMBEDDINGS],
+    }
+    entry = MagicMock()
+    entry.data = {CONF_EMBEDDINGS: {}}
+    handler._get_entry = MagicMock(return_value=entry)
+    handler.async_show_form = MagicMock(return_value={"type": "form"})
+
+    await handler.async_step_advanced()
+
+    schema = handler.async_show_form.call_args.kwargs["data_schema"].schema
+    retention_key = next(
+        key
+        for key in schema
+        if getattr(key, "schema", key) == CONF_EMBEDDING_HISTORY_RETENTION
+    )
+    assert retention_key.default() == DEFAULT_EMBEDDING_HISTORY_RETENTION
+    assert isinstance(schema[retention_key], TextSelector)
+    recall_key = next(
+        key
+        for key in schema
+        if getattr(key, "schema", key) == CONF_CONTEXT_RECALL_MAX_TOKENS
+    )
+    assert recall_key.default() == DEFAULT_CONTEXT_RECALL_MAX_TOKENS
+    assert schema[recall_key].config["min"] == MIN_CONTEXT_RECALL_MAX_TOKENS
+    assert "max" not in schema[recall_key].config
+    assert schema[recall_key].config["step"] == 1
+    snapshot_ttl_key = next(
+        key
+        for key in schema
+        if getattr(key, "schema", key) == CONF_CONTEXT_RECALL_SNAPSHOT_TTL_TURNS
+    )
+    assert snapshot_ttl_key.default() == str(DEFAULT_CONTEXT_RECALL_SNAPSHOT_TTL_TURNS)
+    assert snapshot_ttl_key.description["suggested_value"] == str(
+        DEFAULT_CONTEXT_RECALL_SNAPSHOT_TTL_TURNS
+    )
+    assert isinstance(schema[snapshot_ttl_key], TextSelector)
+    chunk_key = next(
+        key
+        for key in schema
+        if getattr(key, "schema", key) == CONF_EMBEDDING_CHUNK_SIZE
+    )
+    assert chunk_key.default() == DEFAULT_EMBEDDING_CHUNK_SIZE
+    assert schema[chunk_key].config["min"] == 1
+    assert "max" not in schema[chunk_key].config
+    assert schema[chunk_key].config["step"] == 1
+    assert chunk_key.description["suggested_value"] == 7000
+    snapshot_time_ttl_key = next(
+        key
+        for key in schema
+        if getattr(key, "schema", key) == CONF_CONTEXT_RECALL_SNAPSHOT_TTL_TIME
+    )
+    assert snapshot_time_ttl_key.default() == DEFAULT_CONTEXT_RECALL_SNAPSHOT_TTL_TIME
+    assert isinstance(schema[snapshot_time_ttl_key], TextSelector)
+    intra_turn_key = next(
+        key
+        for key in schema
+        if getattr(key, "schema", key) == CONF_CONTEXT_COMPACTION_INTRA_TURN
+    )
+    assert intra_turn_key.default() is DEFAULT_CONTEXT_COMPACTION_INTRA_TURN
+    assert isinstance(schema[intra_turn_key], BooleanSelector)
+    clear_temporary_key = next(
+        key
+        for key in schema
+        if getattr(key, "schema", key) == CONF_CLEAR_INTRA_TURN_EMBEDDINGS
+    )
+    assert clear_temporary_key.default() is False
+    assert isinstance(schema[clear_temporary_key], BooleanSelector)
+    assert CONF_CONTEXT_COMPACTION_TARGET not in _schema_keys(schema)
+    assert CONF_CONTEXT_COMPACTION_RECENT_TURNS not in _schema_keys(schema)
+    assert CONF_CONTEXT_COMPACTION_PROMPT not in _schema_keys(schema)
+    assert CONF_CONTEXT_RECALL_RERANK not in _schema_keys(schema)
+    assert CONF_CONTEXT_RECALL_RERANK_MIN_SCORE not in _schema_keys(schema)
+    max_results_key = next(
+        key
+        for key in schema
+        if getattr(key, "schema", key) == CONF_CONTEXT_RECALL_MAX_RESULTS
+    )
+    assert max_results_key.default() == DEFAULT_CONTEXT_RECALL_MAX_RESULTS
+    assert schema[max_results_key].config["min"] == 1
+    assert "max" not in schema[max_results_key].config
+    close_tolerance_key = next(
+        key
+        for key in schema
+        if getattr(key, "schema", key) == CONF_CONTEXT_RECALL_CLOSE_MATCH_TOLERANCE
+    )
+    assert close_tolerance_key.default() == DEFAULT_CONTEXT_RECALL_CLOSE_MATCH_TOLERANCE
+    assert isinstance(schema[close_tolerance_key], TextSelector)
+    assert CONF_CONTEXT_RECALL_RERANK_MAX_CANDIDATE_TOKENS not in _schema_keys(schema)
+
+
+@pytest.mark.parametrize(
+    "handler_type",
+    [ExtendedOpenAISubentryFlowHandler, ExtendedOpenAIAITaskSubentryFlowHandler],
+)
+async def test_agent_advanced_schema_keyword_recall(hass, handler_type):
+    """Literal recall shares archive and snapshot settings without embeddings."""
+    handler = handler_type()
+    handler.hass = hass
+    handler.context = {"source": "reconfigure"}
+    handler.options = {}
+    handler._temp_data = {
+        CONF_CHAT_MODEL: "gpt-4o-mini",
+        CONF_CONTEXT_TRUNCATE_STRATEGY: [CONTEXT_PRESERVATION_METHOD_KEYWORD],
+    }
+    entry = MagicMock()
+    entry.data = {}
+    handler._get_entry = MagicMock(return_value=entry)
+    handler.async_show_form = MagicMock(return_value={"type": "form"})
+
+    await handler.async_step_advanced()
+
+    schema = handler.async_show_form.call_args.kwargs["data_schema"].schema
+    keys = _schema_keys(schema)
+    assert CONF_EMBEDDING_HISTORY_RETENTION in keys
+    assert CONF_CONTEXT_RECALL_SNAPSHOT_TTL_TURNS in keys
+    assert CONF_CONTEXT_RECALL_SNAPSHOT_TTL_TIME in keys
+    assert CONF_CONTEXT_KEYWORD_RECALL_MAX_TOKENS in keys
+    assert CONF_CLEAR_INTRA_TURN_EMBEDDINGS in keys
+    assert CONF_CONTEXT_RECALL_MAX_TOKENS not in keys
+    assert CONF_CONTEXT_RECALL_MAX_RESULTS not in keys
+    keyword_tokens_key = next(
+        key
+        for key in schema
+        if getattr(key, "schema", key) == CONF_CONTEXT_KEYWORD_RECALL_MAX_TOKENS
+    )
+    assert keyword_tokens_key.default() == DEFAULT_CONTEXT_KEYWORD_RECALL_MAX_TOKENS
+    assert schema[keyword_tokens_key].config["min"] == MIN_CONTEXT_RECALL_MAX_TOKENS
+    assert schema[keyword_tokens_key].config["unit_of_measurement"] == "tokens"
+
+
+@pytest.mark.parametrize(
+    "handler_type",
+    [ExtendedOpenAISubentryFlowHandler, ExtendedOpenAIAITaskSubentryFlowHandler],
+)
+async def test_new_agent_does_not_offer_temporary_embedding_cleanup(hass, handler_type):
+    """A new agent cannot have temporary intra-turn embeddings to clear."""
+    handler = handler_type()
+    handler.hass = hass
+    handler.context = {"source": "user"}
+    handler.options = {}
+    handler._temp_data = {
+        CONF_CHAT_MODEL: "gpt-4o-mini",
+        CONF_CONTEXT_TRUNCATE_STRATEGY: [CONTEXT_PRESERVATION_METHOD_EMBEDDINGS],
+    }
+    if handler_type is ExtendedOpenAISubentryFlowHandler:
+        handler._available_skills = []
+    entry = MagicMock()
+    entry.data = {CONF_EMBEDDINGS: {}}
+    handler._get_entry = MagicMock(return_value=entry)
+    handler.async_show_form = MagicMock(return_value={"type": "form"})
+
+    await handler.async_step_advanced()
+
+    schema = handler.async_show_form.call_args.kwargs["data_schema"].schema
+    assert CONF_CLEAR_INTRA_TURN_EMBEDDINGS not in _schema_keys(schema)
+
+
+@pytest.mark.parametrize(
+    "handler_type",
+    [ExtendedOpenAISubentryFlowHandler, ExtendedOpenAIAITaskSubentryFlowHandler],
+)
+async def test_existing_agent_can_clear_temporary_embeddings_after_switching_strategy(
+    hass, handler_type
+):
+    """Cleanup remains available after changing away from retrieval."""
+    handler = handler_type()
+    handler.hass = hass
+    handler.context = {"source": "reconfigure"}
+    handler.options = {}
+    handler._temp_data = {
+        CONF_CHAT_MODEL: "gpt-4o-mini",
+        CONF_CONTEXT_TRUNCATE_STRATEGY: [CONTEXT_PRESERVATION_METHOD_COMPACT],
+    }
+    entry = MagicMock()
+    entry.data = {CONF_EMBEDDINGS: {}}
+    handler._get_entry = MagicMock(return_value=entry)
+    handler.async_show_form = MagicMock(return_value={"type": "form"})
+
+    await handler.async_step_advanced()
+
+    schema = handler.async_show_form.call_args.kwargs["data_schema"].schema
+    assert CONF_CLEAR_EMBEDDING_HISTORY in _schema_keys(schema)
+    assert CONF_CLEAR_INTRA_TURN_EMBEDDINGS in _schema_keys(schema)
+
+
+@pytest.mark.parametrize(
+    "handler_type",
+    [ExtendedOpenAISubentryFlowHandler, ExtendedOpenAIAITaskSubentryFlowHandler],
+)
+async def test_agent_advanced_reports_scoped_memory_counts(hass, handler_type):
+    """The advanced page reports memory counts for only this agent."""
+    handler = handler_type()
+    handler.hass = hass
+    handler.context = {"source": "reconfigure"}
+    handler.options = {}
+    handler._agent_id = "agent-1"
+    handler._temp_data = {
+        CONF_CHAT_MODEL: "gpt-4o-mini",
+        CONF_CONTEXT_TRUNCATE_STRATEGY: [CONTEXT_PRESERVATION_METHOD_EMBEDDINGS],
+    }
+    memory_store = MagicMock()
+    memory_store.async_counts = AsyncMock(
+        return_value=EmbeddingMemoryCounts(persistent=4, temporary=2)
+    )
+    entry = MagicMock()
+    entry.data = {CONF_EMBEDDINGS: {}}
+    entry.runtime_data = OpenAIServiceRuntime(
+        client=MagicMock(), embedding_memory=memory_store
+    )
+    handler._get_entry = MagicMock(return_value=entry)
+    handler.async_show_form = MagicMock(return_value={"type": "form"})
+
+    result = await handler.async_step_advanced()
+
+    assert result == {"type": "form"}
+    memory_store.async_counts.assert_awaited_once_with("agent-1")
+    assert handler.async_show_form.call_args.kwargs["description_placeholders"] == {
+        "stored_memory_count": "4",
+        "temporary_memory_count": "2",
+    }
+
+
+@pytest.mark.parametrize(
+    "handler_type",
+    [ExtendedOpenAISubentryFlowHandler, ExtendedOpenAIAITaskSubentryFlowHandler],
+)
+async def test_agent_memory_cleanup_is_transient(hass, handler_type):
+    """Agent-scoped cleanup actions execute once and never enter agent data."""
+    handler = handler_type()
+    handler.hass = hass
+    handler.context = {"source": "reconfigure"}
+    handler.options = {}
+    handler._temp_data = {
+        CONF_CONTEXT_TRUNCATE_STRATEGY: [CONTEXT_PRESERVATION_METHOD_EMBEDDINGS]
+    }
+    memory_store = MagicMock()
+    memory_store.async_clear_persistent = AsyncMock()
+    memory_store.async_clear_temporary = AsyncMock()
+    entry = MagicMock()
+    entry.data = {CONF_EMBEDDINGS: {}}
+    entry.runtime_data = OpenAIServiceRuntime(
+        client=MagicMock(), embedding_memory=memory_store
+    )
+    handler._get_entry = MagicMock(return_value=entry)
+    subentry = MagicMock()
+    subentry.subentry_id = "agent-1"
+    handler._get_reconfigure_subentry = MagicMock(return_value=subentry)
+    handler.async_update_and_abort = MagicMock(return_value={"type": "abort"})
+
+    result = await handler.async_step_advanced(
+        {
+            CONF_CLEAR_EMBEDDING_HISTORY: True,
+            CONF_CLEAR_INTRA_TURN_EMBEDDINGS: True,
+            CONF_EMBEDDING_HISTORY_RETENTION: "30d",
+        }
+    )
+
+    assert result == {"type": "abort"}
+    assert handler._clear_embedding_history_requested is False
+    assert handler._clear_intra_turn_embeddings_requested is False
+    memory_store.async_clear_persistent.assert_awaited_once_with("agent-1")
+    memory_store.async_clear_temporary.assert_awaited_once_with("agent-1")
+    assert (
+        CONF_CLEAR_EMBEDDING_HISTORY
+        not in handler.async_update_and_abort.call_args.kwargs["data"]
+    )
+    assert (
+        CONF_CLEAR_INTRA_TURN_EMBEDDINGS
+        not in handler.async_update_and_abort.call_args.kwargs["data"]
+    )
+
+
+@pytest.mark.parametrize(
+    "handler_type",
+    [ExtendedOpenAISubentryFlowHandler, ExtendedOpenAIAITaskSubentryFlowHandler],
+)
+async def test_agent_advanced_schema_exposes_configured_reranker(hass, handler_type):
+    """Both agent types expose reranker controls for retrieval strategies."""
+    handler = handler_type()
+    handler.hass = hass
+    handler.context = {"source": "reconfigure"}
+    handler.options = {}
+    handler._temp_data = {
+        CONF_CHAT_MODEL: "gpt-4o-mini",
+        CONF_CONTEXT_TRUNCATE_STRATEGY: [CONTEXT_PRESERVATION_METHOD_EMBEDDINGS],
+    }
+    entry = MagicMock()
+    entry.data = {CONF_EMBEDDINGS: {}, CONF_RERANKER: {}}
+    handler._get_entry = MagicMock(return_value=entry)
+    handler.async_show_form = MagicMock(return_value={"type": "form"})
+
+    await handler.async_step_advanced()
+
+    schema = handler.async_show_form.call_args.kwargs["data_schema"].schema
+    rerank_key = next(
+        key
+        for key in schema
+        if getattr(key, "schema", key) == CONF_CONTEXT_RECALL_RERANK
+    )
+    assert rerank_key.default() is DEFAULT_CONTEXT_RECALL_RERANK
+    assert isinstance(schema[rerank_key], BooleanSelector)
+    threshold_key = next(
+        key
+        for key in schema
+        if getattr(key, "schema", key) == CONF_CONTEXT_RECALL_RERANK_MIN_SCORE
+    )
+    assert threshold_key.default() == DEFAULT_CONTEXT_RECALL_RERANK_MIN_SCORE
+    assert isinstance(schema[threshold_key], TextSelector)
+    max_results_key = next(
+        key
+        for key in schema
+        if getattr(key, "schema", key) == CONF_CONTEXT_RECALL_MAX_RESULTS
+    )
+    assert max_results_key.default() == DEFAULT_CONTEXT_RECALL_MAX_RESULTS
+    assert schema[max_results_key].config["min"] == 1
+    assert "max" not in schema[max_results_key].config
+    candidate_tokens_key = next(
+        key
+        for key in schema
+        if getattr(key, "schema", key)
+        == CONF_CONTEXT_RECALL_RERANK_MAX_CANDIDATE_TOKENS
+    )
+    assert candidate_tokens_key.default() == (
+        DEFAULT_CONTEXT_RECALL_RERANK_MAX_CANDIDATE_TOKENS
+    )
+    assert isinstance(schema[candidate_tokens_key], TextSelector)
+
+
+@pytest.mark.parametrize(
+    "handler_type",
+    [ExtendedOpenAISubentryFlowHandler, ExtendedOpenAIAITaskSubentryFlowHandler],
+)
+async def test_agent_advanced_schema_combined_retrieval_and_compaction(
+    hass, handler_type
+):
+    """The combined strategy exposes both retrieval and summary settings."""
+    handler = handler_type()
+    handler.hass = hass
+    handler.context = {"source": "reconfigure"}
+    handler.options = {}
+    handler._temp_data = {
+        CONF_CHAT_MODEL: "gpt-4o-mini",
+        CONF_CONTEXT_TRUNCATE_STRATEGY: (
+            [
+                CONTEXT_PRESERVATION_METHOD_COMPACT,
+                CONTEXT_PRESERVATION_METHOD_EMBEDDINGS,
+            ]
+        ),
+    }
+    entry = MagicMock()
+    entry.data = {CONF_EMBEDDINGS: {}}
+    handler._get_entry = MagicMock(return_value=entry)
+    handler.async_show_form = MagicMock(return_value={"type": "form"})
+
+    await handler.async_step_advanced()
+
+    keys = _schema_keys(handler.async_show_form.call_args.kwargs["data_schema"].schema)
+    assert CONF_EMBEDDING_HISTORY_RETENTION in keys
+    assert CONF_CONTEXT_RECALL_SNAPSHOT_TTL_TURNS in keys
+    assert CONF_CONTEXT_COMPACTION_INTRA_TURN in keys
+    assert CONF_CONTEXT_COMPACTION_TARGET in keys
+    assert CONF_CONTEXT_COMPACTION_RECENT_TURNS in keys
+    assert CONF_CONTEXT_COMPACTION_PROMPT in keys
+
+
+@pytest.mark.parametrize(
+    "handler_type",
+    [ExtendedOpenAISubentryFlowHandler, ExtendedOpenAIAITaskSubentryFlowHandler],
+)
+async def test_agent_advanced_rejects_compaction_target_outside_request_budget(
+    hass, handler_type
+):
+    """The compacted prompt and maximum response must fit the threshold."""
+    handler = handler_type()
+    handler.hass = hass
+    handler.context = {"source": "reconfigure"}
+    handler.options = {}
+    handler._temp_data = {
+        CONF_CHAT_MODEL: "gpt-4o-mini",
+        CONF_CONTEXT_THRESHOLD: 1000,
+        CONF_CONTEXT_TRUNCATE_STRATEGY: [CONTEXT_PRESERVATION_METHOD_COMPACT],
+        CONF_MAX_TOKENS: 500,
+    }
+    entry = MagicMock()
+    entry.data = {}
+    handler._get_entry = MagicMock(return_value=entry)
+    handler.async_show_form = MagicMock(return_value={"type": "form"})
+
+    result = await handler.async_step_advanced({CONF_CONTEXT_COMPACTION_TARGET: 501})
+
+    assert result == {"type": "form"}
+    assert handler.async_show_form.call_args.kwargs["errors"] == {
+        CONF_CONTEXT_COMPACTION_TARGET: ("context_compaction_target_exceeds_budget")
+    }
+
+
+@pytest.mark.parametrize(
+    "handler_type",
+    [ExtendedOpenAISubentryFlowHandler, ExtendedOpenAIAITaskSubentryFlowHandler],
+)
+@pytest.mark.parametrize("value", [None, True, 0, -1, 1.5, "invalid"])
+async def test_agent_advanced_rejects_malformed_compaction_target(
+    hass, handler_type, value
+):
+    """Malformed targets use a different error from budget conflicts."""
+    handler = handler_type()
+    handler.hass = hass
+    handler.context = {"source": "reconfigure"}
+    handler.options = {}
+    handler._temp_data = {
+        CONF_CONTEXT_THRESHOLD: 40000,
+        CONF_CONTEXT_TRUNCATE_STRATEGY: [CONTEXT_PRESERVATION_METHOD_COMPACT],
+        CONF_MAX_TOKENS: 500,
+    }
+    entry = MagicMock()
+    entry.data = {}
+    handler._get_entry = MagicMock(return_value=entry)
+    handler.async_show_form = MagicMock(return_value={"type": "form"})
+
+    result = await handler.async_step_advanced({CONF_CONTEXT_COMPACTION_TARGET: value})
+
+    assert result == {"type": "form"}
+    assert handler.async_show_form.call_args.kwargs["errors"] == {
+        CONF_CONTEXT_COMPACTION_TARGET: "invalid_context_compaction_target"
+    }
+
+
+@pytest.mark.parametrize(
+    ("value", "expected"),
+    [("10m", "10m"), ("5h", "5h"), ("50d", "50d"), ("10", "10d")],
+)
+def test_embedding_history_retention_normalization(value, expected):
+    """Supported duration suffixes are retained and no suffix means days."""
+    assert normalize_embedding_history_retention(value) == expected
+
+
+@pytest.mark.parametrize("value", ["", "0", "1s", "1w", "1.5h", "-1d", "10M", None])
+def test_embedding_history_retention_rejects_invalid_values(value):
+    """Unsupported or non-positive retention durations are rejected."""
+    with pytest.raises(ValueError):
+        normalize_embedding_history_retention(value)
+
+
+@pytest.mark.parametrize(
+    "handler_type",
+    [ExtendedOpenAISubentryFlowHandler, ExtendedOpenAIAITaskSubentryFlowHandler],
+)
+async def test_agent_advanced_normalizes_retrieval_retention(hass, handler_type):
+    """Both agent flows persist an omitted retention suffix as days."""
+    handler = handler_type()
+    handler.hass = hass
+    handler.context = {"source": "reconfigure"}
+    handler.options = {}
+    handler._temp_data = {
+        CONF_CONTEXT_TRUNCATE_STRATEGY: [CONTEXT_PRESERVATION_METHOD_EMBEDDINGS]
+    }
+    entry = MagicMock()
+    handler._get_entry = MagicMock(return_value=entry)
+    handler._get_reconfigure_subentry = MagicMock()
+    handler.async_update_and_abort = MagicMock(return_value={"type": "abort"})
+
+    result = await handler.async_step_advanced({CONF_EMBEDDING_HISTORY_RETENTION: "10"})
+
+    assert result == {"type": "abort"}
+    assert (
+        handler.async_update_and_abort.call_args.kwargs["data"][
+            CONF_EMBEDDING_HISTORY_RETENTION
+        ]
+        == "10d"
+    )
+    assert (
+        handler.async_update_and_abort.call_args.kwargs["data"][
+            CONF_CONTEXT_RECALL_SNAPSHOT_TTL_TIME
+        ]
+        == DEFAULT_CONTEXT_RECALL_SNAPSHOT_TTL_TIME
+    )
+
+
+@pytest.mark.parametrize(
+    "handler_type",
+    [ExtendedOpenAISubentryFlowHandler, ExtendedOpenAIAITaskSubentryFlowHandler],
+)
+async def test_agent_advanced_normalizes_snapshot_time_ttl(hass, handler_type):
+    """Both agent flows normalize an omitted snapshot TTL suffix as days."""
+    handler = handler_type()
+    handler.hass = hass
+    handler.context = {"source": "reconfigure"}
+    handler.options = {}
+    handler._temp_data = {
+        CONF_CONTEXT_TRUNCATE_STRATEGY: [CONTEXT_PRESERVATION_METHOD_EMBEDDINGS]
+    }
+    entry = MagicMock()
+    entry.data = {CONF_EMBEDDINGS: {}}
+    handler._get_entry = MagicMock(return_value=entry)
+    handler._get_reconfigure_subentry = MagicMock()
+    handler.async_update_and_abort = MagicMock(return_value={"type": "abort"})
+
+    result = await handler.async_step_advanced(
+        {
+            CONF_EMBEDDING_HISTORY_RETENTION: "30d",
+            CONF_CONTEXT_RECALL_SNAPSHOT_TTL_TIME: "2",
+        }
+    )
+
+    assert result == {"type": "abort"}
+    assert (
+        handler.async_update_and_abort.call_args.kwargs["data"][
+            CONF_CONTEXT_RECALL_SNAPSHOT_TTL_TIME
+        ]
+        == "2d"
+    )
+
+
+@pytest.mark.parametrize(
+    "handler_type",
+    [ExtendedOpenAISubentryFlowHandler, ExtendedOpenAIAITaskSubentryFlowHandler],
+)
+async def test_agent_advanced_rejects_invalid_retrieval_retention(hass, handler_type):
+    """Both agent flows keep the form open for an invalid duration."""
+    handler = handler_type()
+    handler.hass = hass
+    handler.context = {"source": "reconfigure"}
+    handler.options = {}
+    handler._temp_data = {
+        CONF_CHAT_MODEL: "gpt-4o-mini",
+        CONF_CONTEXT_TRUNCATE_STRATEGY: [CONTEXT_PRESERVATION_METHOD_EMBEDDINGS],
+    }
+    entry = MagicMock()
+    entry.data = {CONF_EMBEDDINGS: {}}
+    handler._get_entry = MagicMock(return_value=entry)
+    handler.async_show_form = MagicMock(return_value={"type": "form"})
+
+    result = await handler.async_step_advanced(
+        {CONF_EMBEDDING_HISTORY_RETENTION: "10w"}
+    )
+
+    assert result == {"type": "form"}
+    assert handler.async_show_form.call_args.kwargs["errors"] == {
+        CONF_EMBEDDING_HISTORY_RETENTION: ("invalid_embedding_history_retention")
+    }
+
+
+@pytest.mark.parametrize(
+    "handler_type",
+    [ExtendedOpenAISubentryFlowHandler, ExtendedOpenAIAITaskSubentryFlowHandler],
+)
+@pytest.mark.parametrize("value", ["0", "0m", "0h", "0d", "", "-1h", "2w"])
+async def test_agent_advanced_rejects_invalid_snapshot_time_ttl(
+    hass, handler_type, value
+):
+    """Snapshot time expiry must be a positive supported duration."""
+    handler = handler_type()
+    handler.hass = hass
+    handler.context = {"source": "reconfigure"}
+    handler.options = {}
+    handler._temp_data = {
+        CONF_CHAT_MODEL: "gpt-4o-mini",
+        CONF_CONTEXT_TRUNCATE_STRATEGY: [CONTEXT_PRESERVATION_METHOD_EMBEDDINGS],
+    }
+    entry = MagicMock()
+    entry.data = {CONF_EMBEDDINGS: {}}
+    handler._get_entry = MagicMock(return_value=entry)
+    handler.async_show_form = MagicMock(return_value={"type": "form"})
+
+    result = await handler.async_step_advanced(
+        {
+            CONF_EMBEDDING_HISTORY_RETENTION: "30d",
+            CONF_CONTEXT_RECALL_SNAPSHOT_TTL_TIME: value,
+        }
+    )
+
+    assert result == {"type": "form"}
+    assert handler.async_show_form.call_args.kwargs["errors"] == {
+        CONF_CONTEXT_RECALL_SNAPSHOT_TTL_TIME: (
+            "invalid_context_recall_snapshot_ttl_time"
         )
+    }
+
+
+@pytest.mark.parametrize(
+    "handler_type",
+    [ExtendedOpenAISubentryFlowHandler, ExtendedOpenAIAITaskSubentryFlowHandler],
+)
+async def test_agent_advanced_accepts_blank_snapshot_turn_ttl(hass, handler_type):
+    """A blank turn lifetime disables turn-based expiry."""
+    handler = handler_type()
+    handler.hass = hass
+    handler.context = {"source": "reconfigure"}
+    handler.options = {}
+    handler._temp_data = {
+        CONF_CONTEXT_TRUNCATE_STRATEGY: [CONTEXT_PRESERVATION_METHOD_EMBEDDINGS]
+    }
+    entry = MagicMock()
+    entry.data = {CONF_EMBEDDINGS: {}}
+    handler._get_entry = MagicMock(return_value=entry)
+    handler._get_reconfigure_subentry = MagicMock()
+    handler.async_update_and_abort = MagicMock(return_value={"type": "abort"})
+
+    result = await handler.async_step_advanced(
+        {
+            CONF_EMBEDDING_HISTORY_RETENTION: "30d",
+            CONF_CONTEXT_RECALL_SNAPSHOT_TTL_TURNS: "",
+            CONF_CONTEXT_RECALL_SNAPSHOT_TTL_TIME: "2h",
+        }
+    )
+
+    assert result == {"type": "abort"}
+    saved_data = handler.async_update_and_abort.call_args.kwargs["data"]
+    assert saved_data[CONF_CONTEXT_RECALL_SNAPSHOT_TTL_TURNS] is None
+
+
+@pytest.mark.parametrize(
+    "handler_type",
+    [ExtendedOpenAISubentryFlowHandler, ExtendedOpenAIAITaskSubentryFlowHandler],
+)
+@pytest.mark.parametrize("value", [0, "0", -1, "-1", "1.5", "invalid"])
+async def test_agent_advanced_rejects_invalid_snapshot_turn_ttl(
+    hass, handler_type, value
+):
+    """Turn expiry must be blank or a positive whole number."""
+    handler = handler_type()
+    handler.hass = hass
+    handler.context = {"source": "reconfigure"}
+    handler.options = {}
+    handler._temp_data = {
+        CONF_CONTEXT_TRUNCATE_STRATEGY: [CONTEXT_PRESERVATION_METHOD_EMBEDDINGS]
+    }
+    entry = MagicMock()
+    entry.data = {CONF_EMBEDDINGS: {}}
+    handler._get_entry = MagicMock(return_value=entry)
+    handler.async_show_form = MagicMock(return_value={"type": "form"})
+
+    result = await handler.async_step_advanced(
+        {
+            CONF_EMBEDDING_HISTORY_RETENTION: "30d",
+            CONF_CONTEXT_RECALL_SNAPSHOT_TTL_TURNS: value,
+            CONF_CONTEXT_RECALL_SNAPSHOT_TTL_TIME: "2h",
+        }
+    )
+
+    assert result == {"type": "form"}
+    assert handler.async_show_form.call_args.kwargs["errors"] == {
+        CONF_CONTEXT_RECALL_SNAPSHOT_TTL_TURNS: ("invalid_context_recall_max_results")
+    }
+
+
+@pytest.mark.parametrize(
+    "handler_type",
+    [ExtendedOpenAISubentryFlowHandler, ExtendedOpenAIAITaskSubentryFlowHandler],
+)
+@pytest.mark.parametrize("value", [0, -1, 1.5, True])
+async def test_agent_advanced_rejects_invalid_embedding_chunk_size(
+    hass, handler_type, value
+):
+    """Embedding chunk size is configured and validated per agent."""
+    handler = handler_type()
+    handler.hass = hass
+    handler.context = {"source": "reconfigure"}
+    handler.options = {}
+    handler._temp_data = {
+        CONF_CONTEXT_TRUNCATE_STRATEGY: [CONTEXT_PRESERVATION_METHOD_EMBEDDINGS]
+    }
+    entry = MagicMock()
+    entry.data = {CONF_EMBEDDINGS: {}}
+    handler._get_entry = MagicMock(return_value=entry)
+    handler.async_show_form = MagicMock(return_value={"type": "form"})
+
+    result = await handler.async_step_advanced(
+        {
+            CONF_EMBEDDING_HISTORY_RETENTION: "30d",
+            CONF_CONTEXT_RECALL_SNAPSHOT_TTL_TURNS: "3",
+            CONF_CONTEXT_RECALL_SNAPSHOT_TTL_TIME: "2h",
+            CONF_EMBEDDING_CHUNK_SIZE: value,
+        }
+    )
+
+    assert result == {"type": "form"}
+    assert handler.async_show_form.call_args.kwargs["errors"] == {
+        CONF_EMBEDDING_CHUNK_SIZE: "invalid_embedding_chunk_size"
+    }
+
+
+@pytest.mark.parametrize(
+    "handler_type",
+    [ExtendedOpenAISubentryFlowHandler, ExtendedOpenAIAITaskSubentryFlowHandler],
+)
+async def test_agent_advanced_accepts_unbounded_embedding_chunk_size(
+    hass, handler_type
+):
+    """Embedding chunk size has no integration-defined upper bound."""
+    handler = handler_type()
+    handler.hass = hass
+    handler.context = {"source": "reconfigure"}
+    handler.options = {}
+    handler._temp_data = {
+        CONF_CONTEXT_TRUNCATE_STRATEGY: [CONTEXT_PRESERVATION_METHOD_EMBEDDINGS]
+    }
+    entry = MagicMock()
+    entry.data = {CONF_EMBEDDINGS: {}}
+    handler._get_entry = MagicMock(return_value=entry)
+    handler._get_reconfigure_subentry = MagicMock()
+    handler.async_update_and_abort = MagicMock(return_value={"type": "abort"})
+
+    result = await handler.async_step_advanced(
+        {
+            CONF_EMBEDDING_HISTORY_RETENTION: "30d",
+            CONF_CONTEXT_RECALL_SNAPSHOT_TTL_TURNS: "3",
+            CONF_CONTEXT_RECALL_SNAPSHOT_TTL_TIME: "2h",
+            CONF_EMBEDDING_CHUNK_SIZE: 100001,
+        }
+    )
+
+    assert result == {"type": "abort"}
+    assert (
+        handler.async_update_and_abort.call_args.kwargs["data"][
+            CONF_EMBEDDING_CHUNK_SIZE
+        ]
+        == 100001
+    )
+
+
+@pytest.mark.parametrize(
+    "handler_type",
+    [ExtendedOpenAISubentryFlowHandler, ExtendedOpenAIAITaskSubentryFlowHandler],
+)
+async def test_agent_advanced_normalizes_reranker_options(hass, handler_type):
+    """Both agent flows normalize valid unbounded reranker controls."""
+    handler = handler_type()
+    handler.hass = hass
+    handler.context = {"source": "reconfigure"}
+    handler.options = {}
+    handler._temp_data = {
+        CONF_CONTEXT_TRUNCATE_STRATEGY: [CONTEXT_PRESERVATION_METHOD_EMBEDDINGS]
+    }
+    entry = MagicMock()
+    entry.data = {CONF_EMBEDDINGS: {}, CONF_RERANKER: {}}
+    handler._get_entry = MagicMock(return_value=entry)
+    handler._get_reconfigure_subentry = MagicMock()
+    handler.async_update_and_abort = MagicMock(return_value={"type": "abort"})
+
+    result = await handler.async_step_advanced(
+        {
+            CONF_EMBEDDING_HISTORY_RETENTION: DEFAULT_EMBEDDING_HISTORY_RETENTION,
+            CONF_CONTEXT_RECALL_RERANK: True,
+            CONF_CONTEXT_RECALL_RERANK_MIN_SCORE: " -2.50 ",
+            CONF_CONTEXT_RECALL_MAX_RESULTS: 75,
+            CONF_CONTEXT_RECALL_CLOSE_MATCH_TOLERANCE: " 0.125 ",
+            CONF_CONTEXT_RECALL_RERANK_MAX_CANDIDATE_TOKENS: " 2048 ",
+        }
+    )
+
+    assert result == {"type": "abort"}
+    data = handler.async_update_and_abort.call_args.kwargs["data"]
+    assert data[CONF_CONTEXT_RECALL_RERANK] is True
+    assert data[CONF_CONTEXT_RECALL_RERANK_MIN_SCORE] == "-2.5"
+    assert data[CONF_CONTEXT_RECALL_MAX_RESULTS] == 75
+    assert data[CONF_CONTEXT_RECALL_CLOSE_MATCH_TOLERANCE] == "0.125"
+    assert data[CONF_CONTEXT_RECALL_RERANK_MAX_CANDIDATE_TOKENS] == "2048"
+
+
+@pytest.mark.parametrize(
+    "handler_type",
+    [ExtendedOpenAISubentryFlowHandler, ExtendedOpenAIAITaskSubentryFlowHandler],
+)
+async def test_agent_advanced_blank_close_match_tolerance_disables_it(
+    hass, handler_type
+):
+    """Both agent flows retain a blank close-match tolerance as disabled."""
+    handler = handler_type()
+    handler.hass = hass
+    handler.context = {"source": "reconfigure"}
+    handler.options = {}
+    handler._temp_data = {
+        CONF_CONTEXT_TRUNCATE_STRATEGY: [CONTEXT_PRESERVATION_METHOD_EMBEDDINGS]
+    }
+    entry = MagicMock()
+    entry.data = {CONF_EMBEDDINGS: {}}
+    handler._get_entry = MagicMock(return_value=entry)
+    handler._get_reconfigure_subentry = MagicMock()
+    handler.async_update_and_abort = MagicMock(return_value={"type": "abort"})
+
+    result = await handler.async_step_advanced(
+        {
+            CONF_EMBEDDING_HISTORY_RETENTION: DEFAULT_EMBEDDING_HISTORY_RETENTION,
+            CONF_CONTEXT_RECALL_CLOSE_MATCH_TOLERANCE: "   ",
+        }
+    )
+
+    assert result == {"type": "abort"}
+    assert (
+        handler.async_update_and_abort.call_args.kwargs["data"][
+            CONF_CONTEXT_RECALL_CLOSE_MATCH_TOLERANCE
+        ]
+        == ""
+    )
+
+
+@pytest.mark.parametrize(
+    "handler_type",
+    [ExtendedOpenAISubentryFlowHandler, ExtendedOpenAIAITaskSubentryFlowHandler],
+)
+async def test_agent_advanced_rejects_invalid_reranker_options(hass, handler_type):
+    """Both agent flows reject invalid reranker control values."""
+    handler = handler_type()
+    handler.hass = hass
+    handler.context = {"source": "reconfigure"}
+    handler.options = {}
+    handler._temp_data = {
+        CONF_CHAT_MODEL: "gpt-4o-mini",
+        CONF_CONTEXT_TRUNCATE_STRATEGY: [CONTEXT_PRESERVATION_METHOD_EMBEDDINGS],
+    }
+    entry = MagicMock()
+    entry.data = {CONF_EMBEDDINGS: {}, CONF_RERANKER: {}}
+    handler._get_entry = MagicMock(return_value=entry)
+    handler.async_show_form = MagicMock(return_value={"type": "form"})
+
+    result = await handler.async_step_advanced(
+        {
+            CONF_EMBEDDING_HISTORY_RETENTION: DEFAULT_EMBEDDING_HISTORY_RETENTION,
+            CONF_CONTEXT_RECALL_RERANK_MIN_SCORE: "nan",
+            CONF_CONTEXT_RECALL_MAX_RESULTS: 0,
+            CONF_CONTEXT_RECALL_CLOSE_MATCH_TOLERANCE: "0",
+            CONF_CONTEXT_RECALL_RERANK_MAX_CANDIDATE_TOKENS: "1.5",
+        }
+    )
+
+    assert result == {"type": "form"}
+    assert handler.async_show_form.call_args.kwargs["errors"] == {
+        CONF_CONTEXT_RECALL_MAX_RESULTS: "invalid_context_recall_max_results",
+        CONF_CONTEXT_RECALL_CLOSE_MATCH_TOLERANCE: (
+            "invalid_context_recall_close_match_tolerance"
+        ),
+        CONF_CONTEXT_RECALL_RERANK_MIN_SCORE: (
+            "invalid_context_recall_rerank_min_score"
+        ),
+        CONF_CONTEXT_RECALL_RERANK_MAX_CANDIDATE_TOKENS: (
+            "invalid_context_recall_rerank_max_candidate_tokens"
+        ),
+    }
+
+
+@pytest.mark.parametrize(
+    "handler_type",
+    [ExtendedOpenAISubentryFlowHandler, ExtendedOpenAIAITaskSubentryFlowHandler],
+)
+async def test_agent_advanced_rejects_invalid_keyword_page_size(hass, handler_type):
+    """Both agent flows require a positive literal-recall page budget."""
+    handler = handler_type()
+    handler.hass = hass
+    handler.context = {"source": "reconfigure"}
+    handler.options = {}
+    handler._temp_data = {
+        CONF_CHAT_MODEL: "gpt-4o-mini",
+        CONF_CONTEXT_TRUNCATE_STRATEGY: [CONTEXT_PRESERVATION_METHOD_KEYWORD],
+    }
+    entry = MagicMock()
+    entry.data = {}
+    handler._get_entry = MagicMock(return_value=entry)
+    handler.async_show_form = MagicMock(return_value={"type": "form"})
+
+    result = await handler.async_step_advanced(
+        {
+            CONF_EMBEDDING_HISTORY_RETENTION: DEFAULT_EMBEDDING_HISTORY_RETENTION,
+            CONF_CONTEXT_RECALL_SNAPSHOT_TTL_TIME: (
+                DEFAULT_CONTEXT_RECALL_SNAPSHOT_TTL_TIME
+            ),
+            CONF_CONTEXT_RECALL_SNAPSHOT_TTL_TURNS: (
+                DEFAULT_CONTEXT_RECALL_SNAPSHOT_TTL_TURNS
+            ),
+            CONF_CONTEXT_KEYWORD_RECALL_MAX_TOKENS: 0,
+        }
+    )
+
+    assert result == {"type": "form"}
+    assert handler.async_show_form.call_args.kwargs["errors"] == {
+        CONF_CONTEXT_KEYWORD_RECALL_MAX_TOKENS: (
+            "invalid_context_keyword_recall_max_tokens"
+        )
+    }

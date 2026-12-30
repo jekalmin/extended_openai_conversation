@@ -8,10 +8,14 @@ import httpx2
 from openai import AsyncOpenAI, BadRequestError
 import pytest
 
+from custom_components.extended_openai_conversation import helpers
 from custom_components.extended_openai_conversation.helpers import (
+    CONTEXT_COMPACTION_SUMMARY_PREFIX_TRANSLATION_KEY,
+    CONTEXT_COMPACTION_TOKEN_LIMIT_TRANSLATION_KEY,
     MCP_DEFAULT_PROMPT_TRANSLATION_KEY,
     _preload_openai_chat_resources,
     async_create_chat_completion,
+    async_get_context_compaction_text,
     async_get_mcp_default_prompt,
     get_authenticated_client,
     get_model_config,
@@ -21,6 +25,56 @@ from custom_components.extended_openai_conversation.mcp_client import DEFAULT_MC
 OPENAI_URL = "https://api.openai.com/v1"
 OLLAMA_URL = "http://localhost:11434/v1"
 AZURE_URL = "https://example.openai.azure.com"
+
+
+@pytest.mark.parametrize("provider", ["openai", "azure"])
+async def test_follow_redirects_uses_dedicated_client(hass, provider):
+    """Redirects are enabled for the selected OpenAI client."""
+    redirect_client = MagicMock(name="redirect_client")
+    client_class = "AsyncAzureOpenAI" if provider == "azure" else "AsyncOpenAI"
+    with (
+        patch.object(
+            helpers, "create_async_httpx_client", return_value=redirect_client
+        ) as create,
+        patch.object(helpers, "get_async_client") as shared,
+        patch.object(helpers, client_class) as client,
+    ):
+        await helpers.get_authenticated_client(
+            hass,
+            "test-key",
+            "https://example.com/v1",
+            "2024-02-01",
+            None,
+            provider,
+            skip_authentication=True,
+            follow_redirects=True,
+        )
+    create.assert_called_once_with(hass, follow_redirects=True)
+    shared.assert_not_called()
+    assert client.call_args.kwargs["http_client"] is redirect_client
+
+
+async def test_follow_redirects_disabled_reuses_shared_client(hass):
+    """The default reuses Home Assistant's shared client."""
+    shared_client = MagicMock(name="shared_client")
+    with (
+        patch.object(helpers, "create_async_httpx_client") as create,
+        patch.object(helpers, "get_async_client", return_value=shared_client) as shared,
+        patch.object(helpers, "AsyncOpenAI") as client,
+    ):
+        await helpers.get_authenticated_client(
+            hass,
+            "test-key",
+            "https://example.com/v1",
+            None,
+            None,
+            "openai",
+            skip_authentication=True,
+        )
+    shared.assert_called_once_with(hass)
+    create.assert_not_called()
+    assert client.call_args.kwargs["http_client"] is shared_client
+
 
 # Verbatim error body OpenAI returned for gpt-6.1-sol (issue #22)
 MAX_TOKENS_REJECTED = {
@@ -48,7 +102,10 @@ TOOLS = [{"type": "function", "function": {"name": "f"}}]
 @pytest.mark.parametrize(
     ("translations", "expected"),
     [
-        ({MCP_DEFAULT_PROMPT_TRANSLATION_KEY: "Localized MCP prompt"}, "Localized MCP prompt"),
+        (
+            {MCP_DEFAULT_PROMPT_TRANSLATION_KEY: "Localized MCP prompt"},
+            "Localized MCP prompt",
+        ),
         ({}, DEFAULT_MCP_PROMPT),
     ],
 )
@@ -70,6 +127,28 @@ async def test_get_mcp_default_prompt_uses_translation_with_english_fallback(
         "config",
         integrations={"extended_openai_conversation"},
     )
+
+
+async def test_get_context_compaction_text_localizes_and_formats_runtime_text():
+    """Compaction runtime text uses the request language and token budget."""
+    hass = MagicMock()
+    translations = {
+        CONTEXT_COMPACTION_SUMMARY_PREFIX_TRANSLATION_KEY: "Résumé précédent :",
+        CONTEXT_COMPACTION_TOKEN_LIMIT_TRANSLATION_KEY: (
+            "Limitez le résumé à {max_summary_tokens} jetons."
+        ),
+    }
+    with patch(
+        "custom_components.extended_openai_conversation.helpers.async_get_translations",
+        new=AsyncMock(return_value=translations),
+    ):
+        result = await async_get_context_compaction_text(hass, "fr", 250)
+
+    assert result == (
+        "Résumé précédent :",
+        "Limitez le résumé à 250 jetons.",
+    )
+
 
 COMPLETION = {
     "id": "chatcmpl-1",
@@ -163,9 +242,7 @@ async def test_skip_authentication_returns_client_without_validation(hass):
         )
 
     assert result is client
-    add_executor_job.assert_awaited_once_with(
-        _preload_openai_chat_resources, client
-    )
+    add_executor_job.assert_awaited_once_with(_preload_openai_chat_resources, client)
     client.models.list.assert_not_called()
 
 
