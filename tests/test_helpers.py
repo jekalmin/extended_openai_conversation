@@ -10,6 +10,7 @@ import pytest
 
 from custom_components.extended_openai_conversation.helpers import (
     MCP_DEFAULT_PROMPT_TRANSLATION_KEY,
+    _preload_openai_chat_resources,
     async_create_chat_completion,
     async_get_mcp_default_prompt,
     get_authenticated_client,
@@ -138,10 +139,18 @@ def _kwargs(**params) -> dict:
 async def test_skip_authentication_returns_client_without_validation(hass):
     """The client helper preserves its original skip-authentication contract."""
     client = MagicMock()
+    add_executor_job = AsyncMock()
 
-    with patch(
-        "custom_components.extended_openai_conversation.helpers.AsyncOpenAI",
-        return_value=client,
+    with (
+        patch(
+            "custom_components.extended_openai_conversation.helpers.AsyncOpenAI",
+            return_value=client,
+        ),
+        patch.object(
+            hass,
+            "async_add_executor_job",
+            add_executor_job,
+        ),
     ):
         result = await get_authenticated_client(
             hass=hass,
@@ -154,6 +163,9 @@ async def test_skip_authentication_returns_client_without_validation(hass):
         )
 
     assert result is client
+    add_executor_job.assert_awaited_once_with(
+        _preload_openai_chat_resources, client
+    )
     client.models.list.assert_not_called()
 
 
