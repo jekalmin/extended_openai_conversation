@@ -3,7 +3,8 @@
   "name": "Extended OpenAI Conversation",
   "codeowners": [
     "@jekalmin",
-    "@jamietre"
+    "@jamietre",
+    "@shopsD"
   ],
   "config_flow": true,
   "dependencies": [
