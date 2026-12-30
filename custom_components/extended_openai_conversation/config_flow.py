@@ -69,6 +69,7 @@ from homeassistant.helpers.translation import async_get_translations
 from .application_credentials import oauth_application_context
 from .const import (
     API_PROVIDERS,
+    CONF_ACTIVITY_HISTORY_TURNS,
     CONF_ADVANCED_OPTIONS,
     CONF_API_PROVIDER,
     CONF_API_VERSION,
@@ -131,6 +132,7 @@ from .const import (
     CONTEXT_PRESERVATION_METHOD_EMBEDDINGS,
     CONTEXT_PRESERVATION_METHOD_KEYWORD,
     CONTEXT_PRESERVATION_METHODS,
+    DEFAULT_ACTIVITY_HISTORY_TURNS,
     DEFAULT_ADVANCED_OPTIONS,
     DEFAULT_AI_TASK_NAME,
     DEFAULT_AI_TASK_OPTIONS,
@@ -2609,7 +2611,11 @@ class ExtendedOpenAISubentryFlowHandler(ConfigSubentryFlow):
             chat_model, self._get_entry().data.get(CONF_BASE_URL)
         )
 
-        schema: dict[Any, Any] = {}
+        schema: dict[Any, Any] = {
+            vol.Optional(
+                CONF_ACTIVITY_HISTORY_TURNS, default=DEFAULT_ACTIVITY_HISTORY_TURNS
+            ): NumberSelector(NumberSelectorConfig(min=0, step=1))
+        }
 
         # Add top_p if supported
         if model_config["supports_top_p"]:
@@ -3215,7 +3221,11 @@ class ExtendedOpenAIAITaskSubentryFlowHandler(ConfigSubentryFlow):
             chat_model, self._get_entry().data.get(CONF_BASE_URL)
         )
 
-        schema: dict[Any, Any] = {}
+        schema: dict[Any, Any] = {
+            vol.Optional(
+                CONF_ACTIVITY_HISTORY_TURNS, default=DEFAULT_ACTIVITY_HISTORY_TURNS
+            ): NumberSelector(NumberSelectorConfig(min=0, step=1))
+        }
 
         # Add top_p if supported
         if model_config["supports_top_p"]:

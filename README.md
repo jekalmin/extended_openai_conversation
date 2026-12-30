@@ -208,6 +208,21 @@ The integration will perform compaction based on the specified compaction strate
 -`browse_recalled_context`, `context_recall`, `context_search` and `browse_tool_result` are reserved function names for this integration and relate to compaction. They cannot be used for custom functions. The availability/visibility of these tools to the agent depends on which compaction strategy is enabled for that agent
 - `browse_tool_result` works independently of rolling summary, embedding recall, and literal recall. Disabling it restores full result delivery, including the possibility of context overflow for oversized results.
 
+### Agent activity and cancellation
+
+Each conversation and AI Task agent has an activity sensor. Its `active_conversations` attribute lists current turns by conversation ID, including the current activity, function name, and reasoning when the provider supplies it. Its `turn_history` attribute contains recent completed, cancelled, or failed turns. These attributes are kept in memory and excluded from Recorder. The advanced agent setting **Activity history turns** controls how many completed turns are retained. Set it to zero to disable turn history.
+
+To cancel a particular active turn, call the `extended_openai_conversation.cancel_turn` action with its agent entity ID and conversation ID:
+
+```yaml
+action: extended_openai_conversation.cancel_turn
+data:
+  agent_id: conversation.my_agent
+  conversation_id: "conversation-id"
+```
+
+The action does not cancel a turn while it is compacting. Cancelling cannot undo actions already sent to Home Assistant or external services. Reasoning and tool names are visible to clients that can read the sensor.
+
 ### Functions
 
 #### Supported function types
