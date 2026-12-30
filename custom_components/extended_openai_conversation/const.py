@@ -244,10 +244,14 @@ SERVICE_TIER_OPTIONS = ["auto", "default", "flex", "priority"]
 
 # Reasoning Effort options (for o1, o3, o4, gpt-5 models)
 CONF_REASONING_EFFORT = "reasoning_effort"
-CONF_EXTRA_BODY = "extra_body"
 DEFAULT_REASONING_EFFORT = "low"
-DEFAULT_EXTRA_BODY = ""
 REASONING_EFFORT_OPTIONS = ["low", "medium", "high"]
+
+# Extra body passthrough for OpenAI-compatible backends (ollama, llama.cpp,
+# vLLM, LM Studio, etc.) that accept provider-specific request fields outside
+# the standard schema
+CONF_EXTRA_BODY = "extra_body"
+DEFAULT_EXTRA_BODY = ""
 
 SERVICE_QUERY_IMAGE = "query_image"
 

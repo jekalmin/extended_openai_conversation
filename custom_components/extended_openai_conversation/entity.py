@@ -26,6 +26,7 @@ from voluptuous_openapi import convert
 
 from homeassistant.components import conversation
 from homeassistant.config_entries import ConfigSubentry
+from homeassistant.core import HomeAssistant
 from homeassistant.exceptions import HomeAssistantError, TemplateError
 from homeassistant.helpers import device_registry as dr, llm, template
 from homeassistant.helpers.entity import Entity
@@ -154,6 +155,38 @@ def _format_structured_output(
     return result
 
 
+def _render_extra_body(
+    extra_body_raw: str, hass: HomeAssistant, model: str
+) -> dict[str, Any] | None:
+    """Render the extra_body template option to a dict, or None if unset/invalid.
+
+    extra_body_raw is a Jinja-templatable JSON string (e.g. from the
+    CONF_EXTRA_BODY option); an empty/whitespace-only string means the
+    feature is disabled. A template or JSON error is logged as a warning
+    and treated as unset, rather than failing the conversation turn.
+    """
+    if not extra_body_raw.strip():
+        return None
+
+    try:
+        rendered = template.Template(extra_body_raw, hass).async_render(
+            parse_result=False
+        )
+    except TemplateError as err:
+        _LOGGER.warning("Invalid extra_body template for %s, ignoring: %s", model, err)
+        return None
+
+    if not rendered.strip():
+        return None
+
+    try:
+        parsed: dict[str, Any] = json.loads(rendered)
+        return parsed
+    except json.JSONDecodeError as err:
+        _LOGGER.warning("Invalid extra_body JSON for %s, ignoring: %s", model, err)
+        return None
+
+
 def encode_attachments(
     chat_content: list[conversation.Content],
 ) -> dict[int, list[ChatCompletionContentPartImageParam]]:
@@ -256,6 +289,11 @@ def _convert_content_to_param(
             # Remove tool_calls field if it's an empty array to maintain compatibility
             if msg.get("tool_calls") == []:
                 msg.pop("tool_calls", None)
+            # Some OpenAI-compatible APIs (vLLM, SGLang, etc.) reject assistant
+            # messages missing the "content" key entirely; ensure it's always
+            # present, matching the Mistral empty-tool_calls guard above
+            if "content" not in msg:
+                msg["content"] = None
             messages.append(msg)
         elif content.role == "tool_result":
             messages.append(
@@ -378,22 +416,16 @@ class ExtendedOpenAIBaseLLMEntity(Entity):
                 CONF_SERVICE_TIER, DEFAULT_SERVICE_TIER
             )
 
-        # Add extra_body if configured — passthrough for OpenAI-compatible
+        # Add extra_body if configured - passthrough for OpenAI-compatible
         # backends that accept extra request-body fields (ollama, llama.cpp,
         # vLLM, LM Studio, etc.). E.g. {"chat_template_kwargs":
         # {"enable_thinking": false}} to disable Qwen3 reasoning, or
-        # {"cache_prompt": true} for llama.cpp prompt caching. Value is a
-        # Jinja-templatable JSON string; empty string disables.
-        extra_body_raw = options.get(CONF_EXTRA_BODY, DEFAULT_EXTRA_BODY) or ""
-        if extra_body_raw.strip():
-            try:
-                rendered = template.Template(extra_body_raw, self.hass).async_render(
-                    parse_result=False
-                )
-                if rendered.strip():
-                    api_kwargs["extra_body"] = json.loads(rendered)
-            except (TemplateError, json.JSONDecodeError) as err:
-                _LOGGER.warning("Invalid extra_body for %s, ignoring: %s", model, err)
+        # {"cache_prompt": true} for llama.cpp prompt caching.
+        extra_body = _render_extra_body(
+            options.get(CONF_EXTRA_BODY, DEFAULT_EXTRA_BODY) or "", self.hass, model
+        )
+        if extra_body is not None:
+            api_kwargs["extra_body"] = extra_body
 
         # Add structured output format if provided
         if structure is not None:

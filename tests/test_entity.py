@@ -4,9 +4,11 @@ from pathlib import Path
 
 from custom_components.extended_openai_conversation.entity import (
     _convert_content_to_param,
+    _render_extra_body,
     encode_attachments,
 )
 from homeassistant.components import conversation
+from homeassistant.helpers import llm
 
 
 def test_encode_attachments_reads_and_base64_encodes_image(tmp_path: Path):
@@ -95,3 +97,82 @@ def test_convert_content_to_param_without_attachments_unchanged():
     messages = _convert_content_to_param([content])
 
     assert messages == [{"role": "user", "content": "Hello there"}]
+
+
+def test_assistant_tool_call_without_text_has_content_key():
+    """Assistant messages with tool_calls but no text must still include "content"."""
+    content = conversation.AssistantContent(
+        agent_id="test_agent",
+        content=None,
+        tool_calls=[
+            llm.ToolInput(
+                id="call_1",
+                tool_name="turn_on_light",
+                tool_args={"entity_id": "light.living_room"},
+            )
+        ],
+    )
+
+    messages = _convert_content_to_param([content])
+
+    assert len(messages) == 1
+    assert messages[0]["content"] is None
+
+
+def test_assistant_text_only_content_unchanged():
+    """Assistant messages that already carry text keep their content unchanged."""
+    content = conversation.AssistantContent(
+        agent_id="test_agent",
+        content="Hello there",
+    )
+
+    messages = _convert_content_to_param([content])
+
+    assert len(messages) == 1
+    assert messages[0]["content"] == "Hello there"
+
+
+def test_render_extra_body_empty_string_returns_none(hass):
+    """An empty/unset extra_body option disables the feature."""
+
+    assert _render_extra_body("", hass, "test-model") is None
+    assert _render_extra_body("   ", hass, "test-model") is None
+
+
+def test_render_extra_body_parses_plain_json(hass):
+    """A plain (non-templated) JSON string is parsed as-is."""
+
+    result = _render_extra_body(
+        '{"chat_template_kwargs": {"enable_thinking": false}}', hass, "test-model"
+    )
+
+    assert result == {"chat_template_kwargs": {"enable_thinking": False}}
+
+
+def test_render_extra_body_renders_jinja_before_parsing(hass):
+    """Jinja templating is rendered before the result is parsed as JSON.
+
+    Uses a numeric substitution rather than a Jinja boolean: {{ true }}
+    renders to Python's "True" (capitalized), which isn't valid JSON on
+    its own (json.loads requires lowercase "true") - a real limitation
+    inherited from the reference implementation, not something this test
+    should paper over.
+    """
+
+    result = _render_extra_body('{"seed": {{ 42 }} }', hass, "test-model")
+
+    assert result == {"seed": 42}
+
+
+def test_render_extra_body_invalid_json_returns_none_not_raises(hass):
+    """Malformed JSON logs a warning and disables the feature for this call,
+    rather than failing the conversation turn."""
+
+    assert _render_extra_body("{not valid json", hass, "test-model") is None
+
+
+def test_render_extra_body_invalid_template_returns_none_not_raises(hass):
+    """A broken Jinja template also degrades gracefully rather than raising."""
+
+    # Unclosed {% if %} block - guaranteed Jinja syntax error
+    assert _render_extra_body("{% if true %}", hass, "test-model") is None
