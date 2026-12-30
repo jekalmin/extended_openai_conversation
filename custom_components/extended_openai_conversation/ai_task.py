@@ -61,6 +61,15 @@ class ExtendedOpenAITaskEntity(
         chat_log: conversation.ChatLog,
     ) -> ai_task.GenDataTaskResult:
         """Handle a generate data task."""
+        with self._track_turn(chat_log):
+            return await self._async_generate_data_impl(task, chat_log)
+
+    async def _async_generate_data_impl(
+        self,
+        task: ai_task.GenDataTask,
+        chat_log: conversation.ChatLog,
+    ) -> ai_task.GenDataTaskResult:
+        """Generate and validate the task response."""
         await self._async_handle_chat_log(
             chat_log,
             function_tools=self._get_internal_function_tools(),

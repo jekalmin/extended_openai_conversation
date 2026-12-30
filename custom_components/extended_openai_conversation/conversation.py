@@ -147,7 +147,8 @@ class ExtendedOpenAIAgentEntity(
         ):
             turn_start = len(chat_log.content) - 1
             try:
-                return await self._async_handle_message(user_input, chat_log)
+                with self._track_turn(chat_log):
+                    return await self._async_handle_message(user_input, chat_log)
             except asyncio.CancelledError as err:
                 del chat_log.content[turn_start:]
                 cancelled_error = err
@@ -199,6 +200,7 @@ class ExtendedOpenAIAgentEntity(
                 mcp_context=mcp_context,
             )
         except OpenAIError as err:
+            self._set_current_activity("error")
             _LOGGER.error(err)
             intent_response = intent.IntentResponse(language=user_input.language)
             intent_response.async_set_error(
@@ -209,6 +211,7 @@ class ExtendedOpenAIAgentEntity(
                 response=intent_response, conversation_id=user_input.conversation_id
             )
         except HomeAssistantError as err:
+            self._set_current_activity("error")
             _LOGGER.error("Error during conversation: %s", err, exc_info=True)
             intent_response = intent.IntentResponse(language=user_input.language)
             intent_response.async_set_error(

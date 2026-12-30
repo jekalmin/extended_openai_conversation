@@ -1,13 +1,20 @@
 """Tests for per-agent turn activity and cancellation."""
 
 import asyncio
-from unittest.mock import AsyncMock, MagicMock
+from contextlib import contextmanager
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
 from custom_components.extended_openai_conversation.activity import (
     ActiveTurn,
     AgentActivity,
+)
+from custom_components.extended_openai_conversation.ai_task import (
+    ExtendedOpenAITaskEntity,
+)
+from custom_components.extended_openai_conversation.conversation import (
+    ExtendedOpenAIAgentEntity,
 )
 from custom_components.extended_openai_conversation.entity import (
     ExtendedOpenAIBaseLLMEntity,
@@ -137,7 +144,10 @@ async def test_failed_turn_sets_error_and_cleans_up():
     assert activity.history[-1]["outcome"] == "error"
 
 
-async def test_streaming_reasoning_is_recorded_for_current_turn():
+@pytest.mark.parametrize(
+    "field", ["reasoning_content", "reasoning", "thinking_content"]
+)
+async def test_streaming_reasoning_is_recorded_for_current_turn(field):
     """Provider reasoning is exposed for the current turn as it streams."""
     runtime = OpenAIServiceRuntime(client=MagicMock())
     entity = ExtendedOpenAIBaseLLMEntity(
@@ -151,10 +161,103 @@ async def test_streaming_reasoning_is_recorded_for_current_turn():
 
     async def stream():
         delta = MagicMock(
-            content=None, tool_calls=None, reasoning_content="thinking", reasoning=None
+            content=None,
+            tool_calls=None,
+            reasoning_content=None,
+            reasoning=None,
+            thinking_content=None,
         )
+        setattr(delta, field, "thinking")
         yield MagicMock(choices=[MagicMock(delta=delta, finish_reason="stop")])
 
     stream_result = entity._transform_stream(MagicMock(content=[]), stream())
     assert [part async for part in stream_result] == [{"role": "assistant"}]
     assert activity.conversations["first"].reasoning == "thinking"
+
+
+async def test_cancellation_during_conversation_preparation(hass):
+    """The action can cancel the turn before the model request starts."""
+    runtime = OpenAIServiceRuntime(client=MagicMock())
+    entry = MagicMock(runtime_data=runtime)
+    entity = ExtendedOpenAIAgentEntity(entry, MagicMock(subentry_id="agent", data={}))
+    entity.entity_id = "conversation.test"
+    entity.hass = hass
+    entity._get_exposed_entities = MagicMock(return_value=[])
+    entity._get_function_tools = MagicMock(return_value=[])
+    started = asyncio.Event()
+
+    async def prepare(*args):
+        started.set()
+        await asyncio.Event().wait()
+
+    entity._async_get_mcp_agent_context = AsyncMock(side_effect=prepare)
+    chat = MagicMock(
+        conversation_id="conversation-1", content=[MagicMock(), MagicMock()]
+    )
+    user_input = MagicMock(conversation_id="conversation-1")
+
+    @contextmanager
+    def session(*args):
+        yield MagicMock()
+
+    @contextmanager
+    def chat_log(*args):
+        yield chat
+
+    with (
+        patch(
+            "custom_components.extended_openai_conversation.conversation.async_get_chat_session",
+            side_effect=session,
+        ),
+        patch(
+            "custom_components.extended_openai_conversation.conversation.async_get_chat_log",
+            side_effect=chat_log,
+        ),
+    ):
+        task = asyncio.create_task(entity._async_process_turn(user_input))
+        await started.wait()
+        activity = runtime.activities.agent("agent")
+        assert activity.conversations["conversation-1"].activity == "thinking"
+        activity.cancel("conversation-1")
+        await asyncio.gather(task, return_exceptions=True)
+    assert task.cancelled()
+    assert activity.history[-1]["outcome"] == "cancelled"
+    assert not activity.conversations
+    assert len(chat.content) == 1
+
+
+async def test_task_response_validation_failure_is_recorded():
+    """AI Task activity covers validation after the model call too."""
+    runtime = OpenAIServiceRuntime(client=MagicMock())
+    entity = ExtendedOpenAITaskEntity(
+        MagicMock(runtime_data=runtime), MagicMock(subentry_id="agent", data={})
+    )
+    entity.entity_id = "ai_task.test"
+    entity._async_handle_chat_log = AsyncMock()
+    chat = MagicMock(conversation_id="task-1", content=[MagicMock()])
+    with pytest.raises(HomeAssistantError, match="Last content"):
+        await entity._async_generate_data(MagicMock(name="task", structure=None), chat)
+    activity = runtime.activities.agent("agent")
+    assert activity.last_state == "error"
+    assert activity.history[-1]["outcome"] == "error"
+
+
+async def test_nested_tracking_retains_one_turn_and_reports_handled_error():
+    """Nested model calls do not end the outer turn or hide handled errors."""
+    runtime = OpenAIServiceRuntime(client=MagicMock())
+    entity = ExtendedOpenAIBaseLLMEntity(
+        MagicMock(runtime_data=runtime), MagicMock(subentry_id="agent", data={})
+    )
+    entity.entity_id = "conversation.test"
+    chat = MagicMock(conversation_id="conversation-1")
+    entity._async_handle_chat_log_impl = AsyncMock()
+    activity = runtime.activities.agent("agent")
+    with entity._track_turn(chat):
+        await entity._async_handle_chat_log(chat, [], [])
+        assert "conversation-1" in activity.conversations
+        assert not activity.history
+        entity._set_current_activity("error")
+    assert not activity.conversations
+    assert activity.last_state == "error"
+    assert len(activity.history) == 1
+    assert activity.history[0]["outcome"] == "error"

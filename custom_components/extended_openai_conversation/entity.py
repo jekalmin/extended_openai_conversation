@@ -5,7 +5,8 @@ from __future__ import annotations
 import asyncio
 import base64
 import binascii
-from collections.abc import AsyncGenerator, Collection, Mapping
+from collections.abc import AsyncGenerator, Collection, Iterator, Mapping
+from contextlib import contextmanager
 from dataclasses import dataclass
 import json
 import logging
@@ -1006,35 +1007,8 @@ class ExtendedOpenAIBaseLLMEntity(ContextRecallMixin, ContextManagementMixin, En
         structure: vol.Schema | None = None,
         mcp_context: MCPAgentContext | None = None,
     ) -> None:
-        """Track an individual turn for activity and targeted cancellation."""
-        runtime = self.entry.runtime_data
-        task = asyncio.current_task()
-        conversation_id = chat_log.conversation_id
-        if (
-            not isinstance(runtime, OpenAIServiceRuntime)
-            or task is None
-            or not isinstance(conversation_id, str)
-            or not conversation_id
-        ):
-            return await self._async_handle_chat_log_impl(
-                chat_log,
-                function_tools,
-                exposed_entities,
-                llm_context,
-                structure_name,
-                structure,
-                mcp_context,
-            )
-        activity = runtime.activities.agent(self.subentry.subentry_id)
-        if conversation_id in activity.conversations:
-            raise HomeAssistantError("A turn is already active for this conversation")
-        activity.entity_id = self.entity_id
-        turn = ActiveTurn(task)
-        activity.last_state = "idle"
-        activity.conversations[conversation_id] = turn
-        activity.notify()
-        outcome = "completed"
-        try:
+        """Generate an answer while tracking the active turn."""
+        with self._track_turn(chat_log):
             await self._async_handle_chat_log_impl(
                 chat_log,
                 function_tools,
@@ -1044,6 +1018,36 @@ class ExtendedOpenAIBaseLLMEntity(ContextRecallMixin, ContextManagementMixin, En
                 structure,
                 mcp_context,
             )
+
+    @contextmanager
+    def _track_turn(self, chat_log: conversation.ChatLog) -> Iterator[None]:
+        """Track a turn, allowing nested operations in the same task."""
+        runtime = self.entry.runtime_data
+        task = asyncio.current_task()
+        conversation_id = chat_log.conversation_id
+        if (
+            not isinstance(runtime, OpenAIServiceRuntime)
+            or task is None
+            or not isinstance(conversation_id, str)
+            or not conversation_id
+        ):
+            yield
+            return
+        activity = runtime.activities.agent(self.subentry.subentry_id)
+        existing = activity.conversations.get(conversation_id)
+        if existing is not None and existing.task is task:
+            yield
+            return
+        if existing is not None:
+            raise HomeAssistantError("A turn is already active for this conversation")
+        activity.entity_id = self.entity_id
+        turn = ActiveTurn(task)
+        activity.last_state = "idle"
+        activity.conversations[conversation_id] = turn
+        activity.notify()
+        outcome = "completed"
+        try:
+            yield
         except asyncio.CancelledError:
             outcome = "cancelled"
             raise
@@ -1054,6 +1058,9 @@ class ExtendedOpenAIBaseLLMEntity(ContextRecallMixin, ContextManagementMixin, En
         finally:
             if activity.conversations.get(conversation_id) is turn:
                 del activity.conversations[conversation_id]
+                if outcome == "completed" and turn.activity == "error":
+                    outcome = "error"
+                    activity.last_state = "error"
                 limit = int(
                     self.subentry.data.get(
                         CONF_ACTIVITY_HISTORY_TURNS, DEFAULT_ACTIVITY_HISTORY_TURNS
@@ -1700,8 +1707,13 @@ class ExtendedOpenAIBaseLLMEntity(ContextRecallMixin, ContextManagementMixin, En
             choice = chunk.choices[0]
             delta = choice.delta
 
-            reasoning = getattr(delta, "reasoning_content", None) or getattr(
-                delta, "reasoning", None
+            reasoning = next(
+                (
+                    value
+                    for name in ("reasoning_content", "reasoning", "thinking_content")
+                    if isinstance(value := getattr(delta, name, None), str) and value
+                ),
+                None,
             )
             if isinstance(reasoning, str) and reasoning:
                 self._set_current_activity("thinking", reasoning=reasoning)
