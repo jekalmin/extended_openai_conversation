@@ -1,5 +1,5 @@
 {
-  "name": "extended_openai_conversation",
+  "name": "Extended OpenAI Conversation",
   "render_readme": true,
   "homeassistant": "2026.11.0"
 }
