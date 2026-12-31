@@ -38,7 +38,8 @@ jobs:
           get_package_version() {
             local manifest="$1"
             local package="$2"
-            echo "$manifest" | grep -o "\"$package==[^\"]*\"" | sed "s/\"$package==//;s/\"//"
+            # Allow extras, e.g. "openai[realtime]==1.0.0"
+            echo "$manifest" | grep -oE "\"$package(\[[^]]*\])?==[^\"]*\"" | sed -E 's/.*==//;s/"//'
           }
 
           # Get Python version from HA core
