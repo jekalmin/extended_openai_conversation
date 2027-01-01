@@ -222,25 +222,24 @@ class ExtendedOpenAIAgentEntity(
         """Get custom functions configuration."""
         try:
             function_tools_config = self.subentry.data.get(CONF_FUNCTION_TOOLS)
-            function_tools: list[dict[str, Any]] | None = (
+            configured_tools: list[dict[str, Any]] | None = (
                 yaml.safe_load(function_tools_config)
                 if function_tools_config
                 else DEFAULT_CONF_FUNCTION_TOOLS
             )
-            if function_tools:
-                for function_tool in function_tools:
-                    if isinstance(function_tool, dict) and "function" in function_tool:
-                        function_config = function_tool["function"]
-                        if (
-                            isinstance(function_config, dict)
-                            and "type" in function_config
-                        ):
-                            function = get_function(function_config["type"])
-                            function_tool["function"] = function.validate_schema(
-                                function_config
-                            )
+            function_tools = []
+            for function_tool in configured_tools or []:
+                # Build a new dict: the default tools are shared between calls.
+                match function_tool:
+                    case {"function": {"type": function_type} as function_config}:
+                        function = get_function(function_type)
+                        function_tool = {
+                            **function_tool,
+                            "function": function.validate_schema(function_config),
+                        }
+                function_tools.append(function_tool)
 
-            return function_tools or []
+            return function_tools
         except (InvalidFunction, FunctionNotFound) as e:
             raise e
         except Exception as e:
