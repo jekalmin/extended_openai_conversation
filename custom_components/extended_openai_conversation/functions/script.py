@@ -5,12 +5,15 @@ from __future__ import annotations
 import logging
 from typing import Any
 
+import voluptuous as vol
+
 from homeassistant.components.script import config as script_config
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers import llm
-from homeassistant.helpers.script import Script
+from homeassistant.helpers.script import Script, async_validate_actions_config
 
 from ..const import DOMAIN
+from ..exceptions import InvalidFunction
 from .base import Function
 
 _LOGGER = logging.getLogger(__name__)
@@ -29,9 +32,15 @@ class ScriptFunction(Function):
         llm_context: llm.LLMContext | None,
         exposed_entities: list[dict[str, Any]],
     ) -> Any:
+        try:
+            sequence = await async_validate_actions_config(
+                hass, function_config["sequence"]
+            )
+        except vol.Invalid as err:
+            raise InvalidFunction("script") from err
         script = Script(
             hass,
-            function_config["sequence"],
+            sequence,
             "extended_openai_conversation",
             DOMAIN,
             running_description="[extended_openai_conversation] function",

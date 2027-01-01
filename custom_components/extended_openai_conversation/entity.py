@@ -541,10 +541,12 @@ class ExtendedOpenAIBaseLLMEntity(Entity):
         return {
             "type": "composite",
             "sequence": [
-                {
-                    "type": "script",
-                    "sequence": [{"delay": arguments["delay"]}],
-                },
+                get_function("script").validate_schema(
+                    {
+                        "type": "script",
+                        "sequence": [{"delay": arguments["delay"]}],
+                    }
+                ),
                 function_config,
             ],
         }
