@@ -2,7 +2,7 @@
 # - stable version: from PyPI (latest stable)
 # - dev version: from GitHub (home-assistant/core@dev)
 
-# Component dependencies installed dynamically from HA core:
+# Component dependencies installed by .github/scripts/install_deps.sh from HA manifests:
 # - openai_conversation: openai
 # - conversation: hassil, home-assistant-intents
 # - rest: xmltodict
