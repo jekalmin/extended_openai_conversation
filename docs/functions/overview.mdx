@@ -22,7 +22,7 @@ Every function consists of two parts:
           description: Parameter description
   function:
     type: function_type
-    # Type-specific configuration
+    ...
 ```
 </CodeGroup>
 
@@ -134,26 +134,27 @@ The `function` section defines how to execute the function:
 Add a delay to execute functions in the background after a specified time:
 
 ```yaml
-spec:
-  name: delayed_action
-  description: Execute action after a delay
-  parameters:
-    type: object
-    properties:
-      # Your regular parameters here
-      delay:
-        type: object
-        description: Time to wait before execution
-        properties:
-          hours:
-            type: integer
-            minimum: 0
-          minutes:
-            type: integer
-            minimum: 0
-          seconds:
-            type: integer
-            minimum: 0
+- spec:
+    name: delayed_action
+    description: Execute action after a delay
+    parameters:
+      type: object
+      properties:
+        # Your regular parameters here
+        delay:
+          type: object
+          description: Time to wait before execution
+          properties:
+            hours:
+              type: integer
+              minimum: 0
+            minutes:
+              type: integer
+              minimum: 0
+            seconds:
+              type: integer
+              minimum: 0
+  function: ...
 ```
 
 ## Default Functions

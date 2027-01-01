@@ -66,6 +66,51 @@ Call any Home Assistant service with specified parameters.
   ```
 </Accordion>
 
+### execute_service_single
+
+Like `execute_service`, for one service call: the tool arguments are `domain`, `service` and `service_data` themselves rather than a `list` of calls.
+
+```yaml
+- spec:
+    name: execute_service
+    description: Execute one service in Home Assistant.
+    parameters:
+      type: object
+      properties:
+        domain:
+          type: string
+        service:
+          type: string
+        service_data:
+          type: object
+          properties:
+            entity_id:
+              type: string
+      required:
+      - domain
+      - service
+      - service_data
+  function:
+    type: native
+    name: execute_service_single
+```
+
+### get_user_from_user_id
+
+Return the name of the Home Assistant user who is talking, or `Unknown` when the request has no user. It takes no arguments.
+
+```yaml
+- spec:
+    name: get_user_from_user_id
+    description: Get the name of the current user.
+    parameters:
+      type: object
+      properties: {}
+  function:
+    type: native
+    name: get_user_from_user_id
+```
+
 ### add_automation
 
 Create Home Assistant automations dynamically through conversation.

@@ -262,6 +262,14 @@ Enable **Advanced Options** in the configuration to access these model-specific 
     - `default`: Standard tier
   </Accordion>
 
+  <Accordion title="Extra Body">
+    **Type**: Template (Jinja2) that renders to a JSON object
+
+    **Default**: empty (disabled)
+
+    Extra fields added to the request body, for OpenAI-compatible backends such as Ollama, llama.cpp, vLLM or LM Studio. For example, `{"cache_prompt": true}`. Invalid JSON is logged and ignored.
+  </Accordion>
+
   <Accordion title="Shorten Tool Call ID">
     **Type**: Boolean
 
@@ -277,7 +285,7 @@ Enable **Advanced Options** in the configuration to access these model-specific 
 
 ## Functions Configuration
 
-Functions are defined in YAML format. Here's the default configuration:
+Functions are defined in YAML format as a list of tools. For example, a tool that calls a Home Assistant service:
 
 ```yaml
 - spec:

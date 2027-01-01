@@ -1,7 +1,8 @@
-"""The function tools shown in the examples must still load."""
+"""The function tools shown in the examples and docs must still load."""
 
 from pathlib import Path
 import re
+import textwrap
 
 import pytest
 import yaml
@@ -13,20 +14,24 @@ ROOT = Path(__file__).parents[2]
 
 
 def example_tools() -> list:
-    """Collect the function tools from every YAML block in the examples."""
+    """Collect the function tools from every YAML block in examples and docs."""
+    pages = sorted(
+        [*(ROOT / "examples").rglob("README*.md"), *(ROOT / "docs").rglob("*.mdx")]
+    )
     params = []
-    for readme in sorted((ROOT / "examples").rglob("README*.md")):
-        blocks = re.findall(r"^```ya?ml\n(.*?)^```", readme.read_text(), re.S | re.M)
-        for number, block in enumerate(blocks):
+    for page in pages:
+        # Blocks inside Mintlify components are indented along with their fence.
+        blocks = re.findall(
+            r"^([ \t]*)```ya?ml[^\n]*\n(.*?)^\1```", page.read_text(), re.S | re.M
+        )
+        for number, (_, indented) in enumerate(blocks):
+            block = textwrap.dedent(indented)
             # A block with a bare "..." is a sketch, not a usable configuration.
             if "spec:" not in block or re.search(
                 r"^\s*\.\.\.\s*$|: \.\.\.$", block, re.M
             ):
                 continue
-            name = (
-                f"{readme.parent.relative_to(ROOT / 'examples')}/{readme.stem}#{number}"
-            )
-            params.append(pytest.param(block, id=name))
+            params.append(pytest.param(block, id=f"{page.relative_to(ROOT)}#{number}"))
     return params
 
 
