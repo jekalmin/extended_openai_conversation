@@ -1,0 +1,46 @@
+# What a user says, and what the home looks like before and after.
+# A scenario passes when exactly the states under `expect` changed.
+# Devices are defined in conftest.py; all are off or 0 unless `given` says so.
+- id: turn_on_one
+  say: Turn on the desk lamp.
+  expect: {input_boolean.desk_lamp: "on"}
+
+- id: two_changes
+  say: Turn on the floor fan and set the thermostat to 22.
+  expect:
+    input_boolean.floor_fan: "on"
+    input_number.thermostat: "22.0"
+
+- id: turn_off_what_is_on
+  say: Turn off everything that is on.
+  given:
+    input_boolean.desk_lamp: "on"
+    input_boolean.floor_fan: "on"
+  expect:
+    input_boolean.desk_lamp: "off"
+    input_boolean.floor_fan: "off"
+
+- id: question_changes_nothing
+  say: Is the desk lamp on?
+  expect: {}
+
+- id: unknown_device_changes_nothing
+  say: Turn on the garage heater.
+  expect: {}
+
+# The maximum is only in the attributes, so the model has to read them first.
+- id: read_then_act
+  say: Set the desk lamp brightness to its maximum.
+  extra_functions:
+    - spec:
+        name: get_attributes
+        description: Get the attributes of an entity
+        parameters:
+          type: object
+          properties:
+            entity_id: {type: string}
+          required: [entity_id]
+      function:
+        type: template
+        value_template: "{{ states[entity_id].attributes }}"
+  expect: {input_number.desk_lamp_brightness: "80.0"}

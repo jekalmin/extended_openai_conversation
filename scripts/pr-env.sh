@@ -3,6 +3,7 @@
 #
 #   scripts/pr-env.sh <PR number | git ref>   before -> :8123, after -> :8124
 #   scripts/pr-env.sh test                    ruff, mypy and pytest on both sides
+#   scripts/pr-env.sh eval                    evals/ with a real model; costs tokens
 #   scripts/pr-env.sh ask "<text>"            say it to both agents; replies and tool calls
 #   scripts/pr-env.sh api before|after <path> [json]   call that instance's REST API
 #   scripts/pr-env.sh down                    remove both and restart the dev instance
@@ -12,6 +13,9 @@
 # log in with the dev instance's account, and act on the same devices: make test
 # devices as helpers in the dev instance and expose them to Assist. "ask" and
 # "api" need HA_TOKEN in .env: a long-lived access token of the dev instance.
+# "eval" needs OPENAI_API_KEY in .env or the environment, and compares before
+# and after when they exist, else runs the current tree. EVAL_RUNS and
+# EVAL_MODEL override the runs per scenario and the model.
 #
 # The change runs with the API key stored in .ha-config: read its diff first.
 set -euo pipefail
@@ -75,6 +79,27 @@ ask() { # text
   done
 }
 
+evaluate() {
+  local name
+  if [ -z "${OPENAI_API_KEY:-}" ] && [ -f "$root/.env" ]; then
+    OPENAI_API_KEY="$(sed -n 's/^OPENAI_API_KEY=//p' "$root/.env")"
+  fi
+  export OPENAI_API_KEY
+  local run=("${compose[@]}" run --rm -e OPENAI_API_KEY -e EVAL_RUNS -e EVAL_MODEL)
+  local pytest=(pytest evals -q -p no:cacheprovider --show-capture=no --tb=line)
+  if [ ! -d "$work/before" ]; then
+    "${run[@]}" dev "${pytest[@]}"
+    return
+  fi
+  for name in before after; do
+    echo "== $name"
+    # Both sides are judged by this checkout's scenarios.
+    mkdir -p "$work/$name/evals" "$work/$name/tests"
+    "${run[@]}" -v "$work/$name:/workspace" -v "$root/evals:/workspace/evals" \
+      -v "$root/tests:/workspace/tests" dev "${pytest[@]}" || true
+  done
+}
+
 run_tests() {
   local base name channel
   base="$(git -C "$work/before" rev-parse HEAD)"
@@ -101,6 +126,7 @@ run_tests() {
 
 case "${1:-}" in
   test) run_tests; exit ;;
+  eval) evaluate; exit ;;
   ask) [ $# -eq 2 ] || usage; ask "$2"; exit ;;
   api) [ $# -ge 3 ] || usage; api "$2" "$3" "${4:-}"; echo; exit ;;
 esac

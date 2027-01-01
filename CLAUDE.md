@@ -32,6 +32,7 @@ Source is under `custom_components/extended_openai_conversation/`.
 ## Tests and docs
 
 - `tests/integration/` runs a real Home Assistant with a fake model: add a case there when adding or changing a function.
+- `evals/` asks a real model and costs tokens, so it is outside CI and runs only when the maintainer asks: `scripts/pr-env.sh eval`.
 - `docs/` is the Mintlify site and the living spec: it describes only current behavior, and git history holds the past. A change in behavior, configuration, services or function types updates `docs/` (and `README.md` where it covers the same thing) in the same PR. `tests/test_docs.py` fails on an undocumented function type, service or option.
 
 ## Conventions

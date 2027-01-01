@@ -38,6 +38,8 @@ For each claimed change, run one scenario that behaves differently before and af
 
 A claim you could not exercise is reported as unverified, with the reason.
 
+`scripts/pr-env.sh eval` measures how a real model does on both sides. It costs tokens: run it only when the maintainer asks.
+
 ## 5. Judge
 
 - Correctness, and the code rules in `CLAUDE.md`: cause fixed, nothing superfluous.

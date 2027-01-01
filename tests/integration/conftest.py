@@ -121,7 +121,13 @@ Ask = Callable[..., Awaitable[conversation.ConversationResult]]
 
 
 @pytest.fixture
-async def setup_agent(ha: HomeAssistant) -> Callable[..., Awaitable[Ask]]:
+def api_key() -> str:
+    """Key the integration is set up with; the model behind it is faked."""
+    return "sk-fake"
+
+
+@pytest.fixture
+async def setup_agent(ha: HomeAssistant, api_key: str) -> Callable[..., Awaitable[Ask]]:
     """Set up the integration with the given function tools."""
 
     async def setup(
@@ -135,7 +141,7 @@ async def setup_agent(ha: HomeAssistant) -> Callable[..., Awaitable[Ask]]:
         entry = MockConfigEntry(
             domain=DOMAIN,
             version=2,
-            data={"api_key": "sk-fake", "skip_authentication": True},
+            data={"api_key": api_key, "skip_authentication": True},
             subentries_data=[
                 ConfigSubentryData(
                     data=data,
