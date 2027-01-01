@@ -1,0 +1,4 @@
+# The dev image only needs the dependency lists; .ha-config holds secrets.
+*
+!requirements_test.txt
+!.github/scripts/install_deps.sh

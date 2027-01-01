@@ -44,3 +44,10 @@ coverage.xml
 # OS
 .DS_Store
 Thumbs.db
+
+# Local Home Assistant for development
+.ha-config/
+.env
+
+# Before/after instances made by scripts/pr-env.sh
+.pr-env/
