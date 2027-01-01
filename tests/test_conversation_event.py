@@ -1,5 +1,6 @@
 """Tests for the conversation finished event."""
 
+import asyncio
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 
@@ -55,6 +56,8 @@ async def test_finished_event_excludes_system_message(hass: MagicMock) -> None:
     agent.skill_manager = MagicMock()
     agent.skill_manager.get_all_skills.return_value = []
     hass.config.location_name = "Home"
+    # Newer Home Assistant reads the delta stream in a task of its own.
+    hass.async_create_task = lambda coro, *args, **kwargs: asyncio.create_task(coro)
 
     user_input = conversation.ConversationInput(
         text="Hi",
