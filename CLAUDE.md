@@ -70,7 +70,7 @@ Abstract `Function` base class (`functions/base.py`) with implementations in sep
 
 ## Test Structure
 
-Tests use `pytest` with `pytest-asyncio` and `pytest-homeassistant-custom-component`. All tests are async (`asyncio_mode = "auto"` in pyproject.toml).
+Tests use `pytest` with `pytest-asyncio` and `pytest-homeassistant`. All tests are async (`asyncio_mode = "auto"` in pyproject.toml).
 
 ```
 tests/
