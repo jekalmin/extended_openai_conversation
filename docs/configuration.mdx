@@ -108,7 +108,12 @@ Connection settings (API key, base URL, and similar) live on the main integratio
     Select the OpenAI model to use. Examples:
     - `gpt-5-mini` - Fast and cost-effective
     - `gpt-4o-mini` - Balanced performance
+    - `gpt-6-astra`, `gpt-6-sol`, `gpt-6-luna`, `gpt-6.1-sol`, `gpt-6.1-terra` - Use the Responses API
     - Custom models from compatible providers
+
+    <Note>
+    The GPT-6 and GPT-6.1 IDs above are sent through the Responses API. The ID must match exactly: other names, including Azure deployment names, use the Chat Completions API.
+    </Note>
   </Accordion>
 
   <Accordion title="Max Tokens">
@@ -119,7 +124,7 @@ Connection settings (API key, base URL, and similar) live on the main integratio
     Maximum number of tokens in the AI response. Controls response length and API costs.
 
     <Note>
-    For o1/o3/o4/gpt-5 models, this becomes `max_completion_tokens`.
+    For o1/o3/o4/gpt-5 models, this becomes `max_completion_tokens`. For the GPT-6 and GPT-6.1 models it becomes `max_output_tokens`, which includes reasoning tokens.
     </Note>
   </Accordion>
 
@@ -205,7 +210,7 @@ Enable **Advanced Options** in the configuration to access these model-specific 
     Nucleus sampling parameter. Controls diversity via nucleus sampling. Lower values make responses more focused and deterministic.
 
     <Info>
-    Not available for reasoning models (o1, o3, o4, gpt-5).
+    Not available for reasoning models (o1, o3, o4, gpt-5, GPT-6, GPT-6.1).
     </Info>
   </Accordion>
 
@@ -223,7 +228,7 @@ Enable **Advanced Options** in the configuration to access these model-specific 
     - `2.0` - Maximum creativity
 
     <Info>
-    Not available for reasoning models (o1, o3, o4, gpt-5).
+    Not available for reasoning models (o1, o3, o4, gpt-5, GPT-6, GPT-6.1).
     </Info>
   </Accordion>
 
@@ -232,14 +237,22 @@ Enable **Advanced Options** in the configuration to access these model-specific 
 
     **Default**: `low`
 
-    **Options**: `low`, `medium`, `high`
+    **Options**: depend on the model
 
-    **Available for**: Reasoning models (o1, o3, o4, gpt-5)
+    | Model | Options |
+    | --- | --- |
+    | o1, o3, o4, gpt-5 | `low`, `medium`, `high` |
+    | `gpt-6-astra`, `gpt-6.1-sol` | `low`, `medium`, `high`, `xhigh`, `max` |
+    | `gpt-6-sol`, `gpt-6-luna`, `gpt-6.1-terra` | `none`, `low`, `medium`, `high`, `xhigh`, `max` |
+
+    **Available for**: Reasoning models (o1, o3, o4, gpt-5, GPT-6, GPT-6.1)
 
     Controls the reasoning depth for reasoning models:
     - `low`: Faster responses, basic reasoning
     - `medium`: Balanced reasoning depth
     - `high`: Deep reasoning, slower responses
+    - `none`: No reasoning
+    - `xhigh`, `max`: Deeper than `high`
 
     <Note>
     Higher effort increases response time and token usage.
@@ -253,13 +266,25 @@ Enable **Advanced Options** in the configuration to access these model-specific 
 
     **Options**: `auto`, `default`, `flex`, `priority`
 
-    **Available for**: o3, o4, gpt-5 models
+    **Available for**: o3, o4, gpt-5, GPT-6 and GPT-6.1 models
 
     Controls the service tier affecting response latency and throughput:
     - `flex`: Balanced performance and cost
     - `priority`: Faster responses, higher cost
     - `auto`: Automatic selection based on load
     - `default`: Standard tier
+  </Accordion>
+
+  <Accordion title="Extra Body">
+    **Type**: Template (JSON)
+
+    **Default**: empty
+
+    Extra request body fields for OpenAI-compatible backends.
+
+    <Warning>
+    Not supported by the GPT-6 and GPT-6.1 models: a non-empty value is reported as an error.
+    </Warning>
   </Accordion>
 
   <Accordion title="Shorten Tool Call ID">
