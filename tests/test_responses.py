@@ -93,6 +93,8 @@ def text(value="Gotowe."):
 
 
 def make_log(hass, name="test"):
+    # Newer Home Assistant reads the delta stream in a task of its own.
+    hass.async_create_task = lambda coro, *args, **kwargs: asyncio.create_task(coro)
     return conversation.ChatLog(
         hass,
         name,
