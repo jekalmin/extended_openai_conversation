@@ -1,0 +1,44 @@
+# Development environment
+#   docker compose run --rm dev pytest tests/                     CI's "Test (HA stable)"
+#   CHANNEL=dev docker compose build dev && CHANNEL=dev docker compose run --rm dev pytest tests/
+#   docker compose up -d ha        -> http://localhost:8123
+#   docker compose restart ha      (after code changes)
+#   scripts/pr-env.sh <PR>         before/after instances of a pull request
+services:
+  dev:
+    image: extended-openai-conversation-dev:${CHANNEL:-stable}
+    build:
+      context: .
+      args:
+        CHANNEL: ${CHANNEL:-stable}
+        DATE: ${DATE:-}
+      # Installs exactly what CI installs. Rebuild after requirements change.
+      dockerfile_inline: |
+        FROM python:3.14
+        ARG CHANNEL
+        ARG DATE
+        WORKDIR /deps
+        COPY requirements_test.txt .github/scripts/install_deps.sh ./
+        RUN pip install --upgrade pip && bash install_deps.sh $$CHANNEL && pip install ruff mypy
+    user: "${UID:-1000}:${GID:-1000}"
+    working_dir: /workspace
+    environment:
+      HOME: /tmp
+      PYTHONPATH: /workspace
+      PYTHONDONTWRITEBYTECODE: "1"
+    volumes:
+      - .:/workspace
+
+  ha:
+    image: ghcr.io/home-assistant/home-assistant:${HA_VERSION:-stable}
+    environment:
+      TZ: ${TZ:-Asia/Seoul}
+      PYTHONDONTWRITEBYTECODE: "1"
+    volumes:
+      - ${HA_CONFIG:-./.ha-config}:/config
+      # read-only: stops a marketplace install/update from overwriting the source
+      - ${HA_SOURCE:-.}/custom_components/extended_openai_conversation:/config/custom_components/extended_openai_conversation:ro
+    ports:
+      # Local only by default. Set HA_BIND=0.0.0.0 to reach it from another machine.
+      - "${HA_BIND:-127.0.0.1}:${HA_PORT:-8123}:8123"
+    mem_limit: 2g

@@ -247,7 +247,7 @@ Scrape the current version from home-assistant.io:
       - url
   function:
     type: scrape
-    resource: "{{ url }}"
+    resource_template: "{{ url }}"
     value_template: "Price: {{ price }}, In Stock: {{ stock }}"
     sensor:
       - name: price
@@ -274,14 +274,19 @@ Scrape the current version from home-assistant.io:
     resource: https://news.ycombinator.com
     value_template: >-
       Top Stories:
-      {% for i in range(1, 6) %}
-      {{ i }}. {{ headlines[i-1] }}
-      {% endfor %}
+      1. {{ first }}
+      2. {{ second }}
+      3. {{ third }}
     sensor:
-      - name: headlines
+      - name: first
         select: ".titleline > a"
-        value_template: '{{ value }}'
-        index: all
+        index: 0
+      - name: second
+        select: ".titleline > a"
+        index: 1
+      - name: third
+        select: ".titleline > a"
+        index: 2
 ```
 
 ## Comparison: Scrape vs REST

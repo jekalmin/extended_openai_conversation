@@ -217,13 +217,15 @@ command: "head -n 100 {{ large_file }}"
     sequence:
       - type: read_file
         path: "/config/automations.yaml"
+        allow_dir:
+          - "{{ config_dir }}"
         response_variable: file_content
       - type: template
         value_template: |
-          {% set data = file_content.content | from_yaml %}
-          Found {{ data | length }} automations:
-          {% for auto in data %}
-          - {{ auto.alias }}
+          {% set aliases = file_content.content | regex_findall('alias: (.+)') %}
+          Found {{ aliases | length }} aliases:
+          {% for alias in aliases %}
+          - {{ alias }}
           {% endfor %}
 ```
 
@@ -404,7 +406,6 @@ To read multiple files, use a composite function that loops through each file, o
     The file is outside allowed directories. Either:
     - Move the file to the workspace (`/config/extended_openai_conversation/`)
     - Add the file's directory to `allow_dir`
-    - Use an absolute path to `/config/` if appropriate
   </Accordion>
 
   <Accordion title="File too large">
@@ -448,7 +449,7 @@ To read multiple files, use a composite function that loops through each file, o
   </Accordion>
 
   <Accordion title="Can I read files outside /config?">
-    Yes, by adding directories to `allow_dir`. However, the default workspace and `/config` are always available.
+    Yes, by adding directories to `allow_dir`. Only the working directory is available without it, so this also applies to other files under `/config`.
   </Accordion>
 
   <Accordion title="Are symbolic links followed?">
