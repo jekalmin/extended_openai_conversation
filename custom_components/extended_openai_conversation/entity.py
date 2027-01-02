@@ -53,6 +53,7 @@ from .const import (
 from .exceptions import FunctionNotFound, ParseArgumentsFailed, TokenLengthExceededError
 from .functions import get_function
 from .helpers import get_model_config
+from .prompt_context import with_live_context
 
 if TYPE_CHECKING:
     from . import ExtendedOpenAIConfigEntry
@@ -231,6 +232,8 @@ class ExtendedOpenAIBaseLLMEntity(Entity):
         llm_context: llm.LLMContext | None = None,
         structure_name: str | None = None,
         structure: vol.Schema | None = None,
+        *,
+        live_context: str | None = None,
     ) -> None:
         """Generate an answer for the chat log with streaming support."""
         options = self.subentry.data
@@ -335,10 +338,14 @@ class ExtendedOpenAIBaseLLMEntity(Entity):
             if tools and 0 <= max_function_calls <= n_requests:
                 tool_kwargs["tool_choice"] = "none"
 
-            _LOGGER.info("Prompt for %s: %s", model, json.dumps(messages))
+            if live_context is None:
+                _LOGGER.info("Prompt for %s: %s", model, json.dumps(messages))
+                outgoing = messages
+            else:
+                outgoing = with_live_context(messages, live_context)
 
             stream = await self._client.chat.completions.create(
-                messages=messages,
+                messages=outgoing,
                 **api_kwargs,
                 **tool_kwargs,
             )
@@ -355,7 +362,7 @@ class ExtendedOpenAIBaseLLMEntity(Entity):
                 ):
                     pending_tool_calls.extend(content.tool_calls)
 
-            if pending_tool_calls:
+            if pending_tool_calls and live_context is None:
                 _LOGGER.info("Response Tool Calls %s", pending_tool_calls)
 
             # Execute custom functions
