@@ -16,7 +16,12 @@ from openai.types.chat import (
 )
 import orjson
 import voluptuous as vol
-from voluptuous_openapi import convert
+from voluptuous_openapi import UNSUPPORTED, convert
+
+try:
+    import probatio
+except ImportError:
+    probatio = None  # type: ignore[assignment]
 
 from homeassistant.components import conversation
 from homeassistant.config_entries import ConfigSubentry
@@ -136,12 +141,28 @@ def _format_structured_output(
     schema: vol.Schema, llm_api: llm.APIInstance | None
 ) -> dict[str, Any]:
     """Format the schema to be compatible with OpenAI API."""
-    result: dict[str, Any] = convert(
-        schema,
-        custom_serializer=(
-            llm_api.custom_serializer if llm_api else llm.selector_serializer
-        ),
-    )
+    serializer = llm_api.custom_serializer if llm_api else llm.selector_serializer
+    if probatio is not None and isinstance(schema, probatio.Schema):
+        result: dict[str, Any] = probatio.to_openapi(
+            schema,
+            custom_serializer=serializer,
+            openapi_version="3.1.0",
+        )
+    else:
+        if probatio is not None:
+            probatio_unsupported = probatio.UNSUPPORTED
+            orig_serializer = serializer
+
+            def _compat_serializer(val: Any) -> Any:
+                serialized = orig_serializer(val)
+                return UNSUPPORTED if serialized is probatio_unsupported else serialized
+
+            serializer = _compat_serializer
+
+        result = convert(
+            schema,
+            custom_serializer=serializer,
+        )
 
     _adjust_schema(result)
 
